@@ -1,0 +1,400 @@
+import {
+  AlertCircle,
+  CheckCircle2,
+  Image as ImageIcon,
+  Loader2,
+  Sparkles,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import type { GalleryAsset, GenerationRecipe } from '@/core/types';
+import {
+  buildPromptDirectorMessages,
+  buildRecipeAndAssetFromDirected,
+  parseDirectedRecipe,
+  SAMPLE_CREATIVE_IDEA,
+  type DirectedRecipeOutput,
+} from '@/nimi/director';
+import {
+  generateRuntimeCanvasImage,
+  SLOT_IMAGE_CANVAS,
+  SLOT_PROMPT_ARCHITECT,
+  streamPromptArchitectTurn,
+} from '@/nimi/runtime';
+
+export interface AiStudioDrawerProps {
+  readonly isOpen: boolean;
+  readonly currentRecipe: GenerationRecipe;
+  readonly onClose: () => void;
+  readonly onApplyDirectedRecipe: (payload: {
+    readonly recipe: GenerationRecipe;
+    readonly asset: GalleryAsset;
+  }) => void;
+  readonly onApplyRuntimeImage: (payload: {
+    readonly imageDataUrl: string;
+    readonly width: number;
+    readonly height: number;
+    readonly seed?: number;
+  }) => void;
+}
+
+export function AiStudioDrawer(props: AiStudioDrawerProps) {
+  const [idea, setIdea] = useState('');
+  const [isDirecting, setIsDirecting] = useState(false);
+  const [streamPreview, setStreamPreview] = useState('');
+  const [directed, setDirected] = useState<DirectedRecipeOutput | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  const [isGeneratingImage, setIsGeneratingImage] = useState(false);
+  const [imageProgress, setImageProgress] = useState<string | null>(null);
+
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+    };
+  }, []);
+
+  if (!props.isOpen) return null;
+
+  const handleUseSample = () => {
+    setIdea(SAMPLE_CREATIVE_IDEA);
+    setErrorText(null);
+  };
+
+  const handleDirectPrompt = async () => {
+    const trimmed = idea.trim();
+    if (!trimmed) {
+      setErrorText('Enter a short creative idea or click Sample Idea first.');
+      return;
+    }
+
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
+    setIsDirecting(true);
+    setErrorText(null);
+    setDirected(null);
+    setStreamPreview('');
+
+    const result = await streamPromptArchitectTurn({
+      messages: buildPromptDirectorMessages(trimmed, props.currentRecipe),
+      signal: controller.signal,
+      onDelta: (_chunk, fullText) => {
+        setStreamPreview(fullText);
+      },
+    });
+
+    setIsDirecting(false);
+
+    if (result.status === 'connection-required' || result.status === 'canceled') {
+      return;
+    }
+
+    if (result.status === 'failed') {
+      setErrorText(result.message);
+      return;
+    }
+
+    const parsed = parseDirectedRecipe(result.text);
+    if (!parsed.valid || !parsed.directed) {
+      setErrorText(parsed.errorSummary ?? 'Failed to parse directed recipe JSON.');
+      return;
+    }
+
+    setDirected(parsed.directed);
+  };
+
+  const handleApplyRecipe = () => {
+    if (!directed) return;
+    const built = buildRecipeAndAssetFromDirected(directed, {
+      sampler: props.currentRecipe.sampler,
+      seedLocked: props.currentRecipe.seedLocked,
+    });
+    props.onApplyDirectedRecipe(built);
+  };
+
+  const handleGenerateRuntimeImage = async () => {
+    const promptToUse = directed?.positivePrompt ?? props.currentRecipe.positivePrompt;
+    const negativeToUse = directed?.negativePrompt ?? props.currentRecipe.negativePrompt;
+    const widthToUse = directed?.width ?? props.currentRecipe.width;
+    const heightToUse = directed?.height ?? props.currentRecipe.height;
+
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
+    setIsGeneratingImage(true);
+    setErrorText(null);
+    setImageProgress('Submitting job to Nimi Runtime...');
+
+    const result = await generateRuntimeCanvasImage({
+      prompt: promptToUse,
+      negativePrompt: negativeToUse,
+      width: widthToUse,
+      height: heightToUse,
+      seed: props.currentRecipe.seedLocked ? props.currentRecipe.seed : undefined,
+      signal: controller.signal,
+      onProgress: (status, percent) => {
+        setImageProgress(`${status} (${Math.round(percent)}%)`);
+      },
+    });
+
+    setIsGeneratingImage(false);
+    setImageProgress(null);
+
+    if (result.status === 'connection-required' || result.status === 'canceled') {
+      return;
+    }
+
+    if (result.status === 'failed') {
+      setErrorText(result.message);
+      return;
+    }
+
+    props.onApplyRuntimeImage({
+      imageDataUrl: result.imageDataUrl,
+      width: result.width,
+      height: result.height,
+      seed: result.seed,
+    });
+  };
+
+  return (
+    <div
+      data-testid="inv-ai-drawer"
+      role="dialog"
+      aria-label="AI Prompt and Image Studio"
+      className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-[var(--inv-border-strong)] bg-[var(--inv-surface)] shadow-2xl"
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between border-b border-[var(--inv-border)] px-4 py-3">
+        <div className="flex items-center gap-2">
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--inv-accent-soft)] text-[var(--inv-accent-bright)]">
+            <Sparkles className="h-4 w-4" />
+          </div>
+          <div>
+            <h2 className="m-0 text-sm font-bold text-[var(--inv-text)]">
+              AI Prompt &amp; Image Studio
+            </h2>
+            <p className="m-0 text-[11px] text-[var(--inv-text-dim)]">
+              On-demand Nimi Runtime prompt direction &amp; optional image synthesis
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={props.onClose}
+          aria-label="Close AI Studio drawer"
+          className="rounded-md p-1 text-[var(--inv-text-muted)] hover:bg-[var(--inv-surface-2)] hover:text-[var(--inv-text)]"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      {/* Body */}
+      <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
+        {/* Nimi Model Pills — mounted ONLY inside this on-demand drawer */}
+        <div className="flex flex-col gap-2 rounded-lg border border-[var(--inv-border)] bg-[var(--inv-bg)]/70 p-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--inv-text-muted)]">
+            Nimi Runtime Model Slots
+          </div>
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--inv-text-muted)]">Prompt Director</span>
+              <nimi-model-pill slot-id={SLOT_PROMPT_ARCHITECT}></nimi-model-pill>
+            </div>
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--inv-text-muted)]">Image Canvas (optional)</span>
+              <nimi-model-pill slot-id={SLOT_IMAGE_CANVAS}></nimi-model-pill>
+            </div>
+          </div>
+        </div>
+
+        {/* Creative Brief Input */}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <label
+              htmlFor="inv-ai-idea-textarea"
+              className="text-xs font-semibold text-[var(--inv-text)]"
+            >
+              Creative Idea
+            </label>
+            <button
+              type="button"
+              data-testid="inv-ai-sample-btn"
+              onClick={handleUseSample}
+              className="text-[11px] font-medium text-[var(--inv-accent-bright)] hover:underline"
+            >
+              Sample Idea
+            </button>
+          </div>
+
+          <textarea
+            id="inv-ai-idea-textarea"
+            data-testid="inv-ai-input"
+            rows={3}
+            value={idea}
+            onChange={(e) => setIdea(e.target.value)}
+            placeholder="Describe a scene, lighting mood, camera stock, or material direction..."
+            className="resize-y rounded-lg border border-[var(--inv-border)] bg-[var(--inv-bg)] p-2.5 text-xs leading-relaxed text-[var(--inv-text)] outline-none focus:border-[var(--inv-accent)]"
+          />
+
+          <button
+            type="button"
+            data-testid="inv-ai-generate-btn"
+            disabled={isDirecting}
+            onClick={() => void handleDirectPrompt()}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--inv-accent)] px-3.5 py-2 text-xs font-bold text-[#15161b] transition hover:bg-[var(--inv-accent-hover)] disabled:cursor-wait disabled:opacity-65"
+          >
+            {isDirecting ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Directing Structured Recipe...
+              </>
+            ) : (
+              <>
+                <Wand2 className="h-3.5 w-3.5" />
+                Direct Prompt &amp; Style Recipe
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* Error Box */}
+        {errorText && (
+          <div
+            data-testid="inv-ai-error"
+            role="alert"
+            className="flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-950/40 p-3 text-xs text-red-200"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+            <span>{errorText}</span>
+          </div>
+        )}
+
+        {/* Live streaming text while directing */}
+        {isDirecting && streamPreview && (
+          <div className="rounded-lg border border-[var(--inv-border)] bg-[var(--inv-bg)] p-2.5">
+            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--inv-text-dim)]">
+              Streaming Response
+            </div>
+            <pre className="m-0 max-h-36 overflow-y-auto whitespace-pre-wrap font-mono text-[10px] text-[var(--inv-text-muted)]">
+              {streamPreview}
+            </pre>
+          </div>
+        )}
+
+        {/* Structured Directed Recipe Result Card */}
+        {directed && (
+          <div className="flex flex-col gap-3 rounded-xl border border-[var(--inv-accent)]/50 bg-[var(--inv-bg)] p-3.5">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--inv-accent-bright)]">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>{directed.title}</span>
+                </div>
+                <div className="mt-0.5 font-mono text-[10px] text-[var(--inv-text-dim)]">
+                  {directed.width}×{directed.height} · CFG {directed.cfgScale.toFixed(1)} ·{' '}
+                  {directed.steps} steps
+                </div>
+              </div>
+              <div className="flex items-center gap-1">
+                {directed.palette.map((hex) => (
+                  <span
+                    key={hex}
+                    title={hex}
+                    className="h-4 w-4 rounded-sm border border-white/25"
+                    style={{ backgroundColor: hex }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--inv-text-dim)]">
+                Positive Prompt
+              </span>
+              <p className="m-0 rounded bg-[var(--inv-surface)] p-2 text-xs leading-relaxed text-[var(--inv-text)]">
+                {directed.positivePrompt}
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--inv-text-dim)]">
+                Negative Prompt
+              </span>
+              <p className="m-0 rounded bg-[var(--inv-surface)] p-2 text-[11px] leading-relaxed text-[var(--inv-text-muted)]">
+                {directed.negativePrompt}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap gap-1">
+              {directed.styleTags.map((tag) => (
+                <span
+                  key={tag}
+                  className="rounded bg-[var(--inv-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--inv-accent-bright)]"
+                >
+                  #{tag}
+                </span>
+              ))}
+            </div>
+
+            <p className="m-0 text-[11px] leading-snug text-[var(--inv-text-muted)]">
+              {directed.compositionNotes}
+            </p>
+
+            <button
+              type="button"
+              data-testid="inv-ai-apply-btn"
+              onClick={handleApplyRecipe}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[var(--inv-emerald)] px-3.5 py-2 text-xs font-bold text-[#0c1416] transition hover:brightness-105"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              Apply Recipe &amp; Add to Gallery
+            </button>
+          </div>
+        )}
+
+        {/* Optional Runtime Image Canvas Generator */}
+        <div className="flex flex-col gap-2 rounded-xl border border-[var(--inv-border)] bg-[var(--inv-bg)]/65 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-[var(--inv-text)]">
+              Optional Runtime Image Synthesis
+            </span>
+            <span className="rounded bg-[var(--inv-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--inv-text-muted)]">
+              image_canvas
+            </span>
+          </div>
+          <p className="m-0 text-[11px] leading-relaxed text-[var(--inv-text-dim)]">
+            When you bind an image model to the optional <code>image_canvas</code> slot in
+            Nimi Center, synthesize directly onto your Unified Canvas Base Layer using the{' '}
+            {directed ? 'directed recipe' : 'active workbench prompt'}.
+          </p>
+          <button
+            type="button"
+            data-testid="inv-ai-image-btn"
+            disabled={isGeneratingImage}
+            onClick={() => void handleGenerateRuntimeImage()}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--inv-accent)]/60 bg-[var(--inv-surface-2)] px-3 py-2 text-xs font-semibold text-[var(--inv-accent-bright)] transition hover:bg-[var(--inv-accent)] hover:text-[#15161b] disabled:cursor-wait disabled:opacity-65"
+          >
+            {isGeneratingImage ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {imageProgress ?? 'Generating via Runtime Image Slot...'}
+              </>
+            ) : (
+              <>
+                <ImageIcon className="h-3.5 w-3.5" />
+                Generate via Runtime Image Slot
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

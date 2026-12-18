@@ -1,0 +1,89 @@
+schema_version: 2
+manifest_role: submitted-input
+profile: standalone
+app_id: io.github.nimiplatform.invokeai
+public_slug: invokeai
+carriers:
+  - managed-web
+  - web
+routing_mode: spa
+surface_tone: auto
+access_mode: guest-preview
+locales:
+  en:
+    display_name: InvokeAI
+    summary: Local-first Unified Canvas, Inpaint Mask, and Node-Workflow studio with multi-layer compositing, draggable bounding box, prompt workbench, gallery recipe vault, PNG/JSON export, on-demand AI Prompt & Image Studio, and gallery integration.
+  zh:
+    display_name: InvokeAI 统一画布与节点工作台
+    summary: 本地优先的统一画布、重绘遮罩与节点工作流创作室，支持多图层合成、可拖拽生成框、提示词与采样工作台、画廊配方库、PNG/JSON 导出、按需 AI 提示词与图像工作室及跨应用画廊集成。
+app_access:
+  - runtime.consume
+  - integration.provide
+ai_slots:
+  - slot_id: prompt_architect
+    capability_contract: text.generate
+    label: AI Prompt & Composition Director
+    description: Engineers structured positive and negative prompts, style tags, sampler parameters, color palettes, and composition notes from short creative briefs on demand.
+    required: true
+  - slot_id: image_canvas
+    capability_contract: image.generate
+    label: AI Image Canvas Generator
+    description: Optional on-demand image synthesis into the Unified Canvas bounding box through a user-bound Nimi Runtime image model.
+    required: false
+remote_access:
+  mode: direct
+storage_policy:
+  kind: nimi-mediated-default
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build
+  test_command: pnpm run test:app
+  targets:
+    desktop-universal:
+      payload_path: dist/renderer
+      runtime_entry: payload/index.html
+      build_command: pnpm run build
+    web:
+      payload_path: dist-web
+      runtime_entry: payload/index.html
+      build_command: pnpm run build:web
+local_development:
+  electron:
+    renderer_origin: http://127.0.0.1:4494
+  web:
+    command: pnpm run dev:web
+    local_port: 4494
+safety_profile:
+  intended_audience: general
+  content_descriptors: []
+  ai:
+    direct_interaction: true
+    interaction_notice: present
+    risk_features: []
+    subject_notice: not-applicable
+    outputs:
+      - modality: text
+        exposure: exportable
+        publication_control: not-applicable
+        in_product_notice: present
+        export_visible_marking: absent
+        machine_readable_marking: absent
+      - modality: image
+        exposure: exportable
+        publication_control: not-applicable
+        in_product_notice: present
+        export_visible_marking: absent
+        machine_readable_marking: absent
+  data_practices:
+    publisher_direct_external_network: false
+    telemetry: []
+    third_party_account: none
+    user_content_sharing: none
+    commercial_features: []
+    sensitive_data_categories: []
+  high_impact_decision_uses: []
+metadata:
+  icon: assets/icon.png
+  author: InvokeAI Contributors; Nimi adaptation contributors
+  homepage_url: https://github.com/nimiplatform/InvokeAI
+  support_url: https://github.com/nimiplatform/InvokeAI/issues

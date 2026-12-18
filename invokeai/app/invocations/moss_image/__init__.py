@@ -1,1 +1,0 @@
-"""OpenMOSS MOSS-Image nodes."""
