@@ -27,10 +27,12 @@ import {
 } from '@/nimi/gallery-provider';
 import {
   attachPassiveNimiLifecycle,
+  buildImageGenerateSpecFromCapabilities,
   generateRuntimeCanvasImage,
   INVOKEAI_PROMPT_MAX_TOKENS,
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
   registerActiveNimiOperation,
+  resolveImageCapabilitiesFromSnapshot,
   SLOT_IMAGE_CANVAS,
   SLOT_PROMPT_ARCHITECT,
   streamPromptArchitectTurn,
@@ -358,6 +360,161 @@ describe('InvokeAI AI Prompt Director parser & runtime calls', () => {
       expect(result.width).toBe(512);
       expect(result.height).toBe(512);
     }
+  });
+
+  it('adapts negativePrompt, seed, strength, size/aspectRatio, outputFormat & input roles strictly from model capabilityProfile', async () => {
+    // 1. Local instruction-edit model (e.g. flux3-klein): local route, but supportsNegativePrompt=false & supportsStrength=false
+    const localInstructionCaps = resolveImageCapabilitiesFromSnapshot({
+      config: null,
+      revision: '1',
+      effectiveSelections: [
+        {
+          capabilityContract: 'image.generate',
+          state: 'ready',
+          resource: null,
+          reasons: [],
+          capabilityProfile: {
+            wireDialect: 'sdcpp.flux3_klein',
+            inputRoles: [
+              {
+                role: 'source',
+                mediaKind: 'image',
+                minItems: 0,
+                acceptedMimeTypes: ['image/png'],
+                carrierMode: 'artifact_only',
+              },
+              {
+                role: 'mask',
+                mediaKind: 'image',
+                minItems: 0,
+                acceptedMimeTypes: ['image/png'],
+                carrierMode: 'artifact_only',
+              },
+            ],
+            silentIgnoreFields: [],
+            detail: {
+              oneofKind: 'image',
+              image: {
+                supportedBackgrounds: [],
+                supportedControlTypes: [],
+                supportedOutputFormats: ['png'],
+                supportedSizes: [],
+                supportedAspectRatios: [],
+                supportsNegativePrompt: false,
+                supportsSeed: true,
+                supportsStrength: false,
+                supportedScales: [],
+              },
+            },
+          },
+        },
+      ],
+    });
+    const fluxSpec = buildImageGenerateSpecFromCapabilities({
+      prompt: 'Edit lantern to warm brass',
+      negativePrompt: 'blurry, lowres',
+      alignedWidth: 768,
+      alignedHeight: 512,
+      seed: 4242,
+      inputs: [
+        { role: 'source', mediaKind: 'image', ref: { artifactId: 'src-1' } },
+        { role: 'mask', mediaKind: 'image', ref: { artifactId: 'mask-1' } },
+      ],
+      rawStrength: 0.75,
+      capabilities: localInstructionCaps,
+    });
+    expect(fluxSpec.negativePrompt).toBe('');
+    expect(fluxSpec.seed).toBe(4242);
+    expect('strength' in fluxSpec).toBe(false);
+    expect(fluxSpec.size).toBe('768x512');
+    expect(fluxSpec.aspectRatio).toBe('');
+    expect(fluxSpec.outputFormat).toBe('png');
+
+    // 2. Cloud scale-tier + aspect-ratio model (e.g. gemini.images): supportedSizes=['1K','2K','4K'], supportedAspectRatios=['1:1','3:2','2:3'], supportsSeed=true, supportsNegativePrompt=false, supportsStrength=false
+    const cloudAspectCaps = resolveImageCapabilitiesFromSnapshot({
+      config: null,
+      revision: '2',
+      effectiveSelections: [
+        {
+          capabilityContract: 'image.generate',
+          state: 'ready',
+          resource: null,
+          reasons: [],
+          capabilityProfile: {
+            wireDialect: 'gemini.images',
+            inputRoles: [],
+            silentIgnoreFields: [],
+            detail: {
+              oneofKind: 'image',
+              image: {
+                supportedBackgrounds: [],
+                supportedControlTypes: [],
+                supportedOutputFormats: ['png', 'jpeg'],
+                supportedSizes: ['1K', '2K', '4K'],
+                supportedAspectRatios: ['1:1', '3:2', '2:3'],
+                supportsNegativePrompt: false,
+                supportsSeed: true,
+                supportsStrength: false,
+                supportedScales: [],
+              },
+            },
+          },
+        },
+      ],
+    });
+    const geminiSpec = buildImageGenerateSpecFromCapabilities({
+      prompt: 'Sunlit cedar workshop',
+      negativePrompt: 'watermark',
+      alignedWidth: 768,
+      alignedHeight: 512,
+      seed: 999,
+      capabilities: cloudAspectCaps,
+    });
+    expect(geminiSpec.size).toBe('1K');
+    expect(geminiSpec.aspectRatio).toBe('3:2');
+    expect(geminiSpec.negativePrompt).toBe('');
+    expect(geminiSpec.seed).toBe(999);
+    expect(geminiSpec.outputFormat).toBe('png');
+
+    // 3. Rejects masked inpainting before upload when selected model lacks source/mask inputRoles
+    const uploadStream = vi.fn();
+    const nonInpaintScope = {
+      signal: new AbortController().signal,
+      client: {
+        aiConfig: {
+          get: vi.fn(async () => ({
+            config: null,
+            revision: '2',
+            effectiveSelections: [
+              {
+                capabilityContract: 'image.generate',
+                state: 'ready',
+                resource: null,
+                reasons: [],
+                capabilityProfile: cloudAspectCaps.profile!,
+              },
+            ],
+          })),
+        },
+        ai: {
+          scenarioJobs: { submit: vi.fn(), subscribe: vi.fn(), get: vi.fn(), cancel: vi.fn() },
+          artifacts: { read: vi.fn(), uploadStream },
+        },
+      },
+    } as unknown as NimiAppScope;
+
+    const rejected = await generateRuntimeCanvasImage({
+      prompt: 'Inpaint lantern',
+      width: 512,
+      height: 512,
+      inpaint: {
+        sourcePngBytes: new Uint8Array([1, 2, 3]),
+        maskPngBytes: new Uint8Array([4, 5, 6]),
+      },
+      requireRuntimeFn: async () => ({ ok: true, scope: nonInpaintScope }),
+    });
+    expect(rejected.status).toBe('failed');
+    expect(uploadStream).not.toHaveBeenCalled();
   });
 });
 

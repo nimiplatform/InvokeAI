@@ -41,6 +41,7 @@ export interface CanvasLayer {
   readonly blendMode: LayerBlendMode;
   readonly locked: boolean;
   readonly imageDataUrl?: string;
+  readonly imageBounds?: BoundingBox;
   readonly proceduralKey?: string;
   readonly palette?: readonly string[];
   readonly seed?: number;
@@ -112,6 +113,7 @@ export interface CanvasHistoryState {
 
 export interface InvokeWorkspaceState {
   readonly canvas: CanvasSnapshot;
+  readonly canvasRevision: number;
   readonly history: CanvasHistoryState;
   readonly recipe: GenerationRecipe;
   readonly gallery: readonly GalleryAsset[];

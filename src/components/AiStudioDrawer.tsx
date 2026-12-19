@@ -2,14 +2,24 @@ import {
   AlertCircle,
   CheckCircle2,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Sparkles,
   Wand2,
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { countMaskStrokes, exportCanvasBboxSourceAndMaskPngs } from '@/core/canvas';
-import type { CanvasSnapshot, GalleryAsset, GenerationRecipe } from '@/core/types';
+import {
+  compositeInpaintResultWithMask,
+  countMaskStrokes,
+  exportCanvasBboxSourceAndMaskPngs,
+} from '@/core/canvas';
+import type {
+  BoundingBox,
+  CanvasSnapshot,
+  GalleryAsset,
+  GenerationRecipe,
+} from '@/core/types';
 import {
   buildPromptDirectorMessages,
   buildRecipeAndAssetFromDirected,
@@ -19,27 +29,37 @@ import {
 } from '@/nimi/director';
 import {
   generateRuntimeCanvasImage,
+  readPassiveImageSlotCapabilities,
+  type ResolvedImageSlotCapabilities,
   SLOT_IMAGE_CANVAS,
   SLOT_PROMPT_ARCHITECT,
   streamPromptArchitectTurn,
 } from '@/nimi/runtime';
+import { getNimiShell } from '@nimiplatform/app-shell';
+
+export interface RuntimeImageApplicationPayload {
+  readonly imageDataUrl: string;
+  readonly galleryThumbnailDataUrl?: string;
+  readonly width: number;
+  readonly height: number;
+  readonly seed?: number;
+  readonly isInpaint?: boolean;
+  readonly inpaintBounds?: BoundingBox;
+  readonly submittedRevision: number;
+  readonly forceApplyOnChangedCanvas?: boolean;
+}
 
 export interface AiStudioDrawerProps {
   readonly isOpen: boolean;
   readonly currentRecipe: GenerationRecipe;
   readonly canvasSnapshot: CanvasSnapshot;
+  readonly canvasRevision: number;
   readonly onClose: () => void;
   readonly onApplyDirectedRecipe: (payload: {
     readonly recipe: GenerationRecipe;
     readonly asset: GalleryAsset;
   }) => void;
-  readonly onApplyRuntimeImage: (payload: {
-    readonly imageDataUrl: string;
-    readonly width: number;
-    readonly height: number;
-    readonly seed?: number;
-    readonly isInpaint?: boolean;
-  }) => void;
+  readonly onApplyRuntimeImage: (payload: RuntimeImageApplicationPayload) => boolean;
 }
 
 export function AiStudioDrawer(props: AiStudioDrawerProps) {
@@ -53,8 +73,13 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
   const [imageProgress, setImageProgress] = useState<string | null>(null);
   const [inpaintStrength, setInpaintStrength] = useState(0.75);
   const [useMaskInpaint, setUseMaskInpaint] = useState(true);
+  const [slotCapabilities, setSlotCapabilities] =
+    useState<ResolvedImageSlotCapabilities | null>(null);
+  const [stagedResult, setStagedResult] =
+    useState<RuntimeImageApplicationPayload | null>(null);
 
   const activeAbortRef = useRef<AbortController | null>(null);
+  const imageRequestSeqRef = useRef(0);
 
   const hasCanvasMask =
     countMaskStrokes(props.canvasSnapshot) > 0 || props.canvasSnapshot.maskInverted;
@@ -64,6 +89,29 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
       activeAbortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (!props.isOpen) return;
+    let cancelled = false;
+    const syncCapabilities = async () => {
+      const caps = await readPassiveImageSlotCapabilities();
+      if (!cancelled) {
+        setSlotCapabilities(caps);
+      }
+    };
+    void syncCapabilities();
+    const shell = getNimiShell();
+    const onSlotOrScope = () => {
+      void syncCapabilities();
+    };
+    shell?.addEventListener('nimi:slot-change', onSlotOrScope);
+    shell?.addEventListener('nimi:scope-change', onSlotOrScope);
+    return () => {
+      cancelled = true;
+      shell?.removeEventListener('nimi:slot-change', onSlotOrScope);
+      shell?.removeEventListener('nimi:scope-change', onSlotOrScope);
+    };
+  }, [props.isOpen]);
 
   if (!props.isOpen) return null;
 
@@ -129,6 +177,9 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
     const promptToUse = directed?.positivePrompt ?? props.currentRecipe.positivePrompt;
     const negativeToUse = directed?.negativePrompt ?? props.currentRecipe.negativePrompt;
     const runInpaint = hasCanvasMask && useMaskInpaint;
+    const submittedRevision = props.canvasRevision;
+    const capturedSnapshot = props.canvasSnapshot;
+    const requestId = (imageRequestSeqRef.current += 1);
 
     activeAbortRef.current?.abort();
     const controller = new AbortController();
@@ -136,6 +187,7 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
 
     setIsGeneratingImage(true);
     setErrorText(null);
+    setStagedResult(null);
     setImageProgress(
       runInpaint
         ? 'Exporting pixel-aligned source & mask PNGs...'
@@ -144,30 +196,45 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
 
     let widthToUse = directed?.width ?? props.currentRecipe.width;
     let heightToUse = directed?.height ?? props.currentRecipe.height;
-    let inpaintPayload:
+    let capturedInpaint:
       | {
           readonly sourcePngBytes: Uint8Array;
+          readonly sourceImageDataUrl: string;
           readonly maskPngBytes: Uint8Array;
+          readonly maskAlphaMap: Uint8Array;
+          readonly bbox: BoundingBox;
+          readonly width: number;
+          readonly height: number;
           readonly strength: number;
         }
       | undefined;
 
     if (runInpaint) {
       try {
-        const exported = await exportCanvasBboxSourceAndMaskPngs(props.canvasSnapshot);
+        const exported = await exportCanvasBboxSourceAndMaskPngs(capturedSnapshot);
+        if (requestId !== imageRequestSeqRef.current || controller.signal.aborted) {
+          return;
+        }
         widthToUse = exported.width;
         heightToUse = exported.height;
-        inpaintPayload = {
+        capturedInpaint = {
           sourcePngBytes: exported.sourcePngBytes,
+          sourceImageDataUrl: exported.sourceImageDataUrl,
           maskPngBytes: exported.maskPngBytes,
+          maskAlphaMap: exported.maskAlphaMap,
+          bbox: exported.bbox,
+          width: exported.width,
+          height: exported.height,
           strength: inpaintStrength,
         };
       } catch (err) {
-        setIsGeneratingImage(false);
-        setImageProgress(null);
-        setErrorText(
-          err instanceof Error ? err.message : 'Failed to export canvas source and mask PNGs.',
-        );
+        if (requestId === imageRequestSeqRef.current) {
+          setIsGeneratingImage(false);
+          setImageProgress(null);
+          setErrorText(
+            err instanceof Error ? err.message : 'Failed to export canvas source and mask PNGs.',
+          );
+        }
         return;
       }
     }
@@ -178,32 +245,102 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
       width: widthToUse,
       height: heightToUse,
       seed: props.currentRecipe.seedLocked ? props.currentRecipe.seed : undefined,
-      ...(inpaintPayload ? { inpaint: inpaintPayload } : {}),
+      ...(capturedInpaint
+        ? {
+            inpaint: {
+              sourcePngBytes: capturedInpaint.sourcePngBytes,
+              maskPngBytes: capturedInpaint.maskPngBytes,
+              strength: capturedInpaint.strength,
+            },
+          }
+        : {}),
       signal: controller.signal,
       onProgress: (status, percent) => {
-        setImageProgress(`${status} (${Math.round(percent)}%)`);
+        if (requestId === imageRequestSeqRef.current) {
+          setImageProgress(`${status} (${Math.round(percent)}%)`);
+        }
       },
     });
 
-    setIsGeneratingImage(false);
-    setImageProgress(null);
+    if (requestId !== imageRequestSeqRef.current || controller.signal.aborted) {
+      return;
+    }
 
     if (result.status === 'connection-required' || result.status === 'canceled') {
+      setIsGeneratingImage(false);
+      setImageProgress(null);
       return;
     }
 
     if (result.status === 'failed') {
+      setIsGeneratingImage(false);
+      setImageProgress(null);
       setErrorText(result.message);
       return;
     }
 
+    let payload: RuntimeImageApplicationPayload;
+    if (result.mode === 'inpaint' && capturedInpaint) {
+      try {
+        setImageProgress('Compositing masked inpaint layer...');
+        const composited = await compositeInpaintResultWithMask({
+          generatedImageDataUrl: result.imageDataUrl,
+          sourceImageDataUrl: capturedInpaint.sourceImageDataUrl,
+          maskAlphaMap: capturedInpaint.maskAlphaMap,
+          width: capturedInpaint.width,
+          height: capturedInpaint.height,
+        });
+        if (requestId !== imageRequestSeqRef.current || controller.signal.aborted) {
+          return;
+        }
+        payload = {
+          imageDataUrl: composited.maskedLayerDataUrl,
+          galleryThumbnailDataUrl: composited.previewDataUrl,
+          width: capturedInpaint.width,
+          height: capturedInpaint.height,
+          seed: result.seed,
+          isInpaint: true,
+          inpaintBounds: capturedInpaint.bbox,
+          submittedRevision,
+        };
+      } catch (err) {
+        setIsGeneratingImage(false);
+        setImageProgress(null);
+        setErrorText(
+          err instanceof Error
+            ? err.message
+            : 'Failed to composite generated result with canvas mask.',
+        );
+        return;
+      }
+    } else {
+      payload = {
+        imageDataUrl: result.imageDataUrl,
+        galleryThumbnailDataUrl: result.imageDataUrl,
+        width: result.width,
+        height: result.height,
+        seed: result.seed,
+        isInpaint: false,
+        submittedRevision,
+      };
+    }
+
+    setIsGeneratingImage(false);
+    setImageProgress(null);
+
+    const appliedImmediately = props.onApplyRuntimeImage(payload);
+    if (!appliedImmediately) {
+      setStagedResult(payload);
+    }
+  };
+
+  const handleInsertStagedResult = () => {
+    if (!stagedResult) return;
     props.onApplyRuntimeImage({
-      imageDataUrl: result.imageDataUrl,
-      width: result.width,
-      height: result.height,
-      seed: result.seed,
-      isInpaint: result.mode === 'inpaint',
+      ...stagedResult,
+      forceApplyOnChangedCanvas: true,
     });
+    setStagedResult(null);
   };
 
   return (
@@ -433,7 +570,9 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
                   <span className="flex items-center justify-between">
                     <span>Denoising Strength</span>
                     <span className="font-mono text-[var(--inv-text)]">
-                      {inpaintStrength.toFixed(2)}
+                      {slotCapabilities && !slotCapabilities.supportsStrength
+                        ? 'Model-managed'
+                        : inpaintStrength.toFixed(2)}
                     </span>
                   </span>
                   <input
@@ -442,11 +581,45 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
                     min={0.1}
                     max={1}
                     step={0.05}
+                    disabled={Boolean(slotCapabilities && !slotCapabilities.supportsStrength)}
                     value={inpaintStrength}
                     onChange={(e) => setInpaintStrength(Number(e.target.value))}
                   />
                 </label>
               )}
+            </div>
+          )}
+          {stagedResult && (
+            <div
+              data-testid="inv-ai-staged-result"
+              className="flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 p-2.5 text-[11px] text-amber-100"
+            >
+              <div className="font-semibold">
+                Canvas changed during generation — edits preserved
+              </div>
+              <p className="m-0 leading-snug text-amber-200/90">
+                Saved the completed result to Gallery without overwriting your subsequent
+                canvas edits.
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="inv-ai-staged-apply-btn"
+                  onClick={handleInsertStagedResult}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-[var(--inv-accent)] px-2.5 py-1.5 text-[11px] font-bold text-[#15161b] hover:bg-[var(--inv-accent-hover)]"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  {stagedResult.isInpaint ? 'Insert Masked Layer' : 'Apply to Base Layer'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="inv-ai-staged-dismiss-btn"
+                  onClick={() => setStagedResult(null)}
+                  className="rounded-md border border-[var(--inv-border)] px-2.5 py-1.5 text-[11px] text-[var(--inv-text-muted)] hover:text-[var(--inv-text)]"
+                >
+                  Keep Gallery Only
+                </button>
+              </div>
             </div>
           )}
           <button

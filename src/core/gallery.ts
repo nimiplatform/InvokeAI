@@ -184,6 +184,7 @@ export function createInitialWorkspaceState(): InvokeWorkspaceState {
   const initialAsset = starters[0]!;
   return {
     canvas: createDefaultCanvasSnapshot(initialAsset),
+    canvasRevision: 0,
     history: createEmptyHistory(),
     recipe: { ...initialAsset.recipe },
     gallery: starters,

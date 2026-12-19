@@ -344,6 +344,7 @@ export function setBaseLayerArtwork(
             ...layer,
             visible: true,
             imageDataUrl: payload.imageDataUrl,
+            imageBounds: undefined,
             artworkTitle: payload.title,
             proceduralKey: payload.proceduralKey,
             palette: payload.palette ? [...payload.palette] : layer.palette,
@@ -354,6 +355,60 @@ export function setBaseLayerArtwork(
   };
 
   return payload.clearMasks ? clearMaskLayers(baseUpdated) : baseUpdated;
+}
+
+/**
+ * Inserts a masked inpaint patch as a non-destructive raster layer pinned to its
+ * captured generation `bounds`, preserving `Base Image`, all existing `Paint Layer`s
+ * and their strokes, and `Control Reference` layers intact.
+ */
+export function applyInpaintLayerToCanvas(
+  snapshot: CanvasSnapshot,
+  payload: {
+    readonly maskedImageDataUrl: string;
+    readonly bounds: BoundingBox;
+    readonly title?: string;
+    readonly seed?: number;
+    readonly clearConsumedMask?: boolean;
+  },
+): CanvasSnapshot {
+  const existingInpaintCount = snapshot.layers.filter(
+    (layer) => layer.kind === 'paint' && Boolean(layer.imageBounds),
+  ).length;
+  const layerName =
+    payload.title?.trim() || `Inpaint Layer ${existingInpaintCount + 1}`;
+  const inpaintLayer: CanvasLayer = {
+    id: `layer-paint-inpaint-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name: layerName,
+    kind: 'paint',
+    visible: true,
+    opacity: 1,
+    blendMode: 'source-over',
+    locked: false,
+    imageDataUrl: payload.maskedImageDataUrl,
+    imageBounds: { ...payload.bounds },
+    ...(payload.seed !== undefined ? { seed: payload.seed } : {}),
+    artworkTitle: layerName,
+    strokes: [],
+  };
+
+  const insertIndex = snapshot.layers.findIndex(
+    (layer) => layer.kind === 'mask' || layer.kind === 'control',
+  );
+  const nextLayers = [...snapshot.layers];
+  if (insertIndex === -1) {
+    nextLayers.push(inpaintLayer);
+  } else {
+    nextLayers.splice(insertIndex, 0, inpaintLayer);
+  }
+
+  const updated: CanvasSnapshot = {
+    ...snapshot,
+    layers: nextLayers,
+    activeLayerId: inpaintLayer.id,
+  };
+
+  return payload.clearConsumedMask !== false ? clearMaskLayers(updated) : updated;
 }
 
 export function importImageToCanvas(
@@ -542,24 +597,45 @@ export function compositeCanvasToContext(
     ctx.globalAlpha = Math.max(0, Math.min(1, layer.opacity));
     ctx.globalCompositeOperation = layer.blendMode as GlobalCompositeOperation;
 
-    // 1. Raster / Procedural layer content inside bounding box
+    // 1. Raster / Procedural layer content inside layer bounds (or active bounding box)
+    const layerBounds = layer.imageBounds ?? bbox;
     if (layer.imageDataUrl) {
       const img = options.loadedImages?.get(layer.imageDataUrl);
       if (img && img.complete && img.naturalWidth > 0) {
-        ctx.drawImage(img, bbox.x, bbox.y, bbox.width, bbox.height);
+        ctx.drawImage(
+          img,
+          layerBounds.x,
+          layerBounds.y,
+          layerBounds.width,
+          layerBounds.height,
+        );
       } else if (layer.kind === 'base') {
-        paintProceduralFallbackToContext(ctx, bbox.x, bbox.y, bbox.width, bbox.height, {
+        paintProceduralFallbackToContext(
+          ctx,
+          layerBounds.x,
+          layerBounds.y,
+          layerBounds.width,
+          layerBounds.height,
+          {
+            palette: layer.palette,
+            seed: layer.seed,
+            title: layer.artworkTitle,
+          },
+        );
+      }
+    } else if (layer.kind === 'base') {
+      paintProceduralFallbackToContext(
+        ctx,
+        layerBounds.x,
+        layerBounds.y,
+        layerBounds.width,
+        layerBounds.height,
+        {
           palette: layer.palette,
           seed: layer.seed,
           title: layer.artworkTitle,
-        });
-      }
-    } else if (layer.kind === 'base') {
-      paintProceduralFallbackToContext(ctx, bbox.x, bbox.y, bbox.width, bbox.height, {
-        palette: layer.palette,
-        seed: layer.seed,
-        title: layer.artworkTitle,
-      });
+        },
+      );
     }
 
     // 2. Control reference structural guide
@@ -693,6 +769,109 @@ function loadImageElement(src: string): Promise<HTMLImageElement | null> {
   });
 }
 
+export async function loadCanvasLayerImages(
+  snapshot: CanvasSnapshot,
+  existing?: ReadonlyMap<string, HTMLImageElement>,
+): Promise<Map<string, HTMLImageElement>> {
+  const images = new Map<string, HTMLImageElement>(existing ?? []);
+  for (const layer of snapshot.layers) {
+    if (layer.visible && layer.imageDataUrl && !images.has(layer.imageDataUrl)) {
+      const loaded = await loadImageElement(layer.imageDataUrl);
+      if (loaded) {
+        images.set(layer.imageDataUrl, loaded);
+      }
+    }
+  }
+  return images;
+}
+
+/**
+ * Applies a binary/alpha mask map (`0..255`, where `255` = edited region and `0` =
+ * preserved region) to an RGBA pixel buffer in place so unmasked pixels become
+ * strictly transparent (`[0, 0, 0, 0]`) and can never overwrite underlying layers.
+ */
+export function applyMaskAlphaToRgbaPixels(
+  rgba: Uint8ClampedArray,
+  maskAlphaMap: Uint8Array,
+): void {
+  const pixelCount = Math.min(Math.floor(rgba.length / 4), maskAlphaMap.length);
+  for (let p = 0; p < pixelCount; p += 1) {
+    const maskAlpha = maskAlphaMap[p] ?? 0;
+    const offset = p * 4;
+    if (maskAlpha <= 0) {
+      rgba[offset] = 0;
+      rgba[offset + 1] = 0;
+      rgba[offset + 2] = 0;
+      rgba[offset + 3] = 0;
+    } else if (maskAlpha < 255) {
+      rgba[offset + 3] = Math.round(((rgba[offset + 3] ?? 255) * maskAlpha) / 255);
+    }
+  }
+}
+
+/**
+ * Composites a Runtime-generated image strictly through the captured binary mask
+ * (`maskAlphaMap`), returning both a transparent masked patch PNG (for non-destructive
+ * canvas layer insertion) and a full-bbox preview PNG (source + masked patch for Gallery).
+ */
+export async function compositeInpaintResultWithMask(options: {
+  readonly generatedImageDataUrl: string;
+  readonly sourceImageDataUrl?: string;
+  readonly maskAlphaMap: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+}): Promise<{
+  readonly maskedLayerDataUrl: string;
+  readonly previewDataUrl: string;
+}> {
+  const { generatedImageDataUrl, sourceImageDataUrl, maskAlphaMap, width, height } = options;
+  if (width <= 0 || height <= 0 || maskAlphaMap.length !== width * height) {
+    throw new Error('Mask alpha map dimensions do not match target inpaint dimensions.');
+  }
+  const generatedImg = await loadImageElement(generatedImageDataUrl);
+  if (!generatedImg) {
+    throw new Error('Failed to decode generated image for masked compositing.');
+  }
+
+  const patchCanvas = document.createElement('canvas');
+  patchCanvas.width = width;
+  patchCanvas.height = height;
+  const patchCtx = patchCanvas.getContext('2d');
+  if (!patchCtx) {
+    throw new Error('2D canvas context unavailable for masked inpaint compositing.');
+  }
+  patchCtx.clearRect(0, 0, width, height);
+  patchCtx.drawImage(generatedImg, 0, 0, width, height);
+
+  const patchImageData = patchCtx.getImageData(0, 0, width, height);
+  applyMaskAlphaToRgbaPixels(patchImageData.data, maskAlphaMap);
+  patchCtx.putImageData(patchImageData, 0, 0);
+  const maskedLayerDataUrl = patchCanvas.toDataURL('image/png');
+
+  if (!sourceImageDataUrl) {
+    return { maskedLayerDataUrl, previewDataUrl: maskedLayerDataUrl };
+  }
+
+  const sourceImg = await loadImageElement(sourceImageDataUrl);
+  if (!sourceImg) {
+    return { maskedLayerDataUrl, previewDataUrl: maskedLayerDataUrl };
+  }
+  const previewCanvas = document.createElement('canvas');
+  previewCanvas.width = width;
+  previewCanvas.height = height;
+  const previewCtx = previewCanvas.getContext('2d');
+  if (!previewCtx) {
+    return { maskedLayerDataUrl, previewDataUrl: maskedLayerDataUrl };
+  }
+  previewCtx.clearRect(0, 0, width, height);
+  previewCtx.drawImage(sourceImg, 0, 0, width, height);
+  previewCtx.drawImage(patchCanvas, 0, 0, width, height);
+  return {
+    maskedLayerDataUrl,
+    previewDataUrl: previewCanvas.toDataURL('image/png'),
+  };
+}
+
 async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   const blob = await new Promise<Blob | null>((resolve) => {
     if (typeof canvas.toBlob === 'function') {
@@ -719,7 +898,10 @@ async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> 
 
 export interface ExportedInpaintPair {
   readonly sourcePngBytes: Uint8Array;
+  readonly sourceImageDataUrl: string;
   readonly maskPngBytes: Uint8Array;
+  readonly maskAlphaMap: Uint8Array;
+  readonly bbox: BoundingBox;
   readonly width: number;
   readonly height: number;
   readonly hasMask: boolean;
@@ -848,9 +1030,11 @@ export async function exportCanvasBboxSourceAndMaskPngs(
   // Normalize to strict opaque binary PNG (white #ffffff = edit, black #000000 = preserve)
   const maskImageData = maskCtx.getImageData(0, 0, width, height);
   const px = maskImageData.data;
-  for (let i = 0; i < px.length; i += 4) {
+  const maskAlphaMap = new Uint8Array(width * height);
+  for (let i = 0, p = 0; i < px.length; i += 4, p += 1) {
     const isEdited = (px[i + 3] ?? 0) >= 64;
     const v = isEdited ? 255 : 0;
+    maskAlphaMap[p] = v;
     px[i] = v;
     px[i + 1] = v;
     px[i + 2] = v;
@@ -858,6 +1042,7 @@ export async function exportCanvasBboxSourceAndMaskPngs(
   }
   maskCtx.putImageData(maskImageData, 0, 0);
 
+  const sourceImageDataUrl = sourceCanvas.toDataURL('image/png');
   const [sourcePngBytes, maskPngBytes] = await Promise.all([
     canvasToPngBytes(sourceCanvas),
     canvasToPngBytes(maskCanvas),
@@ -865,7 +1050,10 @@ export async function exportCanvasBboxSourceAndMaskPngs(
 
   return {
     sourcePngBytes,
+    sourceImageDataUrl,
     maskPngBytes,
+    maskAlphaMap,
+    bbox: { ...bbox },
     width,
     height,
     hasMask,

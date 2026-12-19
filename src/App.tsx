@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AiStudioDrawer } from '@/components/AiStudioDrawer';
+import {
+  AiStudioDrawer,
+  type RuntimeImageApplicationPayload,
+} from '@/components/AiStudioDrawer';
 import { LayersGalleryDock } from '@/components/LayersGalleryDock';
 import { NodeWorkflowView } from '@/components/NodeWorkflowView';
 import { PromptWorkbench } from '@/components/PromptWorkbench';
@@ -10,11 +13,13 @@ import {
   addCanvasLayer,
   appendStrokeToLayer,
   applyAspectPresetToBbox,
+  applyInpaintLayerToCanvas,
   clearMaskLayers,
   commitCanvasChange,
   compositeCanvasToContext,
   countMaskStrokes,
   importImageToCanvas,
+  loadCanvasLayerImages,
   redoCanvasChange,
   removeCanvasLayer,
   reorderCanvasLayer,
@@ -129,7 +134,12 @@ export function App() {
           prev.history,
           nextCanvas,
         );
-        return { ...prev, canvas, history };
+        return {
+          ...prev,
+          canvas,
+          canvasRevision: prev.canvasRevision + 1,
+          history,
+        };
       });
     },
     [],
@@ -138,14 +148,26 @@ export function App() {
   const handleUndo = useCallback(() => {
     setWorkspace((prev) => {
       const { canvas, history } = undoCanvasChange(prev.canvas, prev.history);
-      return { ...prev, canvas, history };
+      if (canvas === prev.canvas) return prev;
+      return {
+        ...prev,
+        canvas,
+        canvasRevision: prev.canvasRevision + 1,
+        history,
+      };
     });
   }, []);
 
   const handleRedo = useCallback(() => {
     setWorkspace((prev) => {
       const { canvas, history } = redoCanvasChange(prev.canvas, prev.history);
-      return { ...prev, canvas, history };
+      if (canvas === prev.canvas) return prev;
+      return {
+        ...prev,
+        canvas,
+        canvasRevision: prev.canvasRevision + 1,
+        history,
+      };
     });
   }, []);
 
@@ -195,6 +217,7 @@ export function App() {
       return {
         ...prev,
         canvas,
+        canvasRevision: prev.canvasRevision + 1,
         history,
         recipe: {
           ...prev.recipe,
@@ -226,6 +249,7 @@ export function App() {
         return {
           ...prev,
           canvas,
+          canvasRevision: prev.canvasRevision + 1,
           history,
           recipe: { ...prev.recipe, width: bbox.width, height: bbox.height },
         };
@@ -310,6 +334,7 @@ export function App() {
       return {
         ...prev,
         canvas,
+        canvasRevision: prev.canvasRevision + 1,
         history,
         recipe: nextRecipe,
         gallery: addGalleryAsset(prev.gallery, asset),
@@ -364,6 +389,7 @@ export function App() {
         return {
           ...prev,
           canvas,
+          canvasRevision: prev.canvasRevision + 1,
           history,
           recipe: { ...asset.recipe },
           activeGalleryId: asset.id,
@@ -418,13 +444,17 @@ export function App() {
     [applyCanvasMutation, flashStatus],
   );
 
-  const handleExportPng = useCallback(() => {
+  const handleExportPng = useCallback(async () => {
     const offscreen = document.createElement('canvas');
     offscreen.width = CANVAS_STAGE_WIDTH;
     offscreen.height = CANVAS_STAGE_HEIGHT;
     const ctx = offscreen.getContext('2d');
     if (ctx) {
-      compositeCanvasToContext(ctx, workspace.canvas, { showBoundingBox: false });
+      const loadedImages = await loadCanvasLayerImages(workspace.canvas);
+      compositeCanvasToContext(ctx, workspace.canvas, {
+        loadedImages,
+        showBoundingBox: false,
+      });
       offscreen.toBlob((blob) => {
         if (blob) {
           const slug = workspace.recipe.title
@@ -478,6 +508,7 @@ export function App() {
         return {
           ...prev,
           canvas,
+          canvasRevision: prev.canvasRevision + 1,
           history,
           recipe: result.activeRecipe,
           gallery: nextGallery,
@@ -510,6 +541,7 @@ export function App() {
         return {
           ...prev,
           canvas,
+          canvasRevision: prev.canvasRevision + 1,
           history,
           recipe: payload.recipe,
           gallery: addGalleryAsset(prev.gallery, payload.asset),
@@ -522,14 +554,18 @@ export function App() {
   );
 
   const handleApplyRuntimeImage = useCallback(
-    (payload: {
-      readonly imageDataUrl: string;
-      readonly width: number;
-      readonly height: number;
-      readonly seed?: number;
-      readonly isInpaint?: boolean;
-    }) => {
+    (payload: RuntimeImageApplicationPayload): boolean => {
+      const canApplyImmediately =
+        Boolean(payload.forceApplyOnChangedCanvas) ||
+        workspaceRef.current.canvasRevision === payload.submittedRevision;
+
+      let appliedToCanvas = canApplyImmediately;
       setWorkspace((prev) => {
+        const revisionStillMatches =
+          Boolean(payload.forceApplyOnChangedCanvas) ||
+          prev.canvasRevision === payload.submittedRevision;
+        appliedToCanvas = revisionStillMatches;
+
         const nextRecipe: GenerationRecipe = {
           ...prev.recipe,
           width: payload.width,
@@ -537,38 +573,60 @@ export function App() {
           seed: payload.seed ?? prev.recipe.seed,
           source: 'runtime-image',
         };
-        const nextCanvas = setBaseLayerArtwork(prev.canvas, {
-          imageDataUrl: payload.imageDataUrl,
-          title: nextRecipe.title,
-          palette: nextRecipe.palette,
-          seed: nextRecipe.seed,
-          width: payload.width,
-          height: payload.height,
-          preserveBbox: payload.isInpaint,
-          clearMasks: payload.isInpaint,
-        });
+        const shouldAddGalleryAsset = !payload.forceApplyOnChangedCanvas;
+        const asset = shouldAddGalleryAsset
+          ? createGalleryAssetFromRecipe(nextRecipe, {
+              thumbnailDataUrl: payload.galleryThumbnailDataUrl ?? payload.imageDataUrl,
+            })
+          : null;
+
+        if (!revisionStillMatches) {
+          return {
+            ...prev,
+            gallery: asset ? addGalleryAsset(prev.gallery, asset) : prev.gallery,
+          };
+        }
+
+        const nextCanvas =
+          payload.isInpaint && payload.inpaintBounds
+            ? applyInpaintLayerToCanvas(prev.canvas, {
+                maskedImageDataUrl: payload.imageDataUrl,
+                bounds: payload.inpaintBounds,
+                title: `Inpaint · ${nextRecipe.title}`,
+                seed: nextRecipe.seed,
+                clearConsumedMask: !payload.forceApplyOnChangedCanvas,
+              })
+            : setBaseLayerArtwork(prev.canvas, {
+                imageDataUrl: payload.imageDataUrl,
+                title: nextRecipe.title,
+                palette: nextRecipe.palette,
+                seed: nextRecipe.seed,
+                width: payload.width,
+                height: payload.height,
+              });
         const { canvas, history } = commitCanvasChange(
           prev.canvas,
           prev.history,
           nextCanvas,
         );
-        const asset = createGalleryAssetFromRecipe(nextRecipe, {
-          thumbnailDataUrl: payload.imageDataUrl,
-        });
         return {
           ...prev,
           canvas,
+          canvasRevision: prev.canvasRevision + 1,
           history,
           recipe: nextRecipe,
-          gallery: addGalleryAsset(prev.gallery, asset),
-          activeGalleryId: asset.id,
+          gallery: asset ? addGalleryAsset(prev.gallery, asset) : prev.gallery,
+          activeGalleryId: asset ? asset.id : prev.activeGalleryId,
         };
       });
       flashStatus(
-        payload.isInpaint
-          ? 'Applied inpainted result onto Unified Canvas (Undo available)'
-          : 'Applied generated image from Nimi Runtime onto Unified Canvas',
+        !appliedToCanvas
+          ? 'Canvas changed during generation — saved result to Gallery without overwriting edits'
+          : payload.isInpaint
+            ? 'Inserted masked inpaint layer onto Unified Canvas (Undo available)'
+            : 'Applied generated image onto Base Layer (other layers preserved)',
       );
+      return appliedToCanvas;
     },
     [flashStatus],
   );
@@ -677,6 +735,7 @@ export function App() {
         isOpen={aiDrawerOpen}
         currentRecipe={workspace.recipe}
         canvasSnapshot={workspace.canvas}
+        canvasRevision={workspace.canvasRevision}
         onClose={() => setAiDrawerOpen(false)}
         onApplyDirectedRecipe={handleApplyDirectedRecipe}
         onApplyRuntimeImage={handleApplyRuntimeImage}

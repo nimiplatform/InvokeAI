@@ -3,6 +3,8 @@ import {
   addCanvasLayer,
   appendStrokeToLayer,
   applyAspectPresetToBbox,
+  applyInpaintLayerToCanvas,
+  applyMaskAlphaToRgbaPixels,
   clearMaskLayers,
   commitCanvasChange,
   countMaskStrokes,
@@ -289,5 +291,99 @@ describe('InvokeAI Gallery Vault — starters, CRUD, JSON export/import & persis
     expect(reloaded.gallery).toHaveLength(5);
     expect(reloaded.gallery[0]?.title).toBe('Persisted Night Harbor');
     expect(reloaded.viewMode).toBe('workflow');
+  });
+
+  it('zeros unmasked RGBA pixels and inserts non-destructive inpaint layers preserving all project layers', () => {
+    // 2x2 RGBA image: [R,G,B,A] per pixel
+    const rgba = new Uint8ClampedArray([
+      220, 120, 40, 255, // pixel 0: unmasked (preserve base -> transparent)
+      50, 180, 240, 255, // pixel 1: masked (edit -> opaque)
+      90, 90, 90, 200, // pixel 2: half-masked (128)
+      255, 255, 255, 255, // pixel 3: unmasked (preserve base -> transparent)
+    ]);
+    const maskAlpha = new Uint8Array([0, 255, 128, 0]);
+    applyMaskAlphaToRgbaPixels(rgba, maskAlpha);
+
+    expect(Array.from(rgba.slice(0, 4))).toEqual([0, 0, 0, 0]);
+    expect(Array.from(rgba.slice(4, 8))).toEqual([50, 180, 240, 255]);
+    expect(rgba[11]).toBe(100);
+    expect(Array.from(rgba.slice(12, 16))).toEqual([0, 0, 0, 0]);
+
+    // Project with Base Image + custom Paint Layer strokes + Control Reference + Mask strokes
+    const starter = createStarterGalleryAssets()[0]!;
+    let snap = createDefaultCanvasSnapshot(starter);
+    let history = createEmptyHistory();
+
+    snap = appendStrokeToLayer(snap, 'layer-paint', {
+      id: 'stroke-paint-1',
+      mode: 'brush',
+      color: '#2cf2c2',
+      size: 16,
+      opacity: 0.9,
+      points: [
+        { x: 300, y: 300 },
+        { x: 360, y: 340 },
+      ],
+    });
+    snap = importImageToCanvas(
+      snap,
+      'data:image/png;base64,iVBORw0KGgo=',
+      'control',
+      'pose-guide.png',
+    );
+    snap = appendStrokeToLayer(snap, 'layer-mask', {
+      id: 'stroke-mask-1',
+      mode: 'mask',
+      color: '#f5a623',
+      size: 32,
+      opacity: 0.7,
+      points: [
+        { x: 420, y: 420 },
+        { x: 480, y: 460 },
+      ],
+    });
+
+    const originalBaseUrl = snap.layers.find((l) => l.kind === 'base')!.imageDataUrl;
+    const capturedBounds = { ...snap.bbox };
+
+    const afterInpaint = applyInpaintLayerToCanvas(snap, {
+      maskedImageDataUrl: 'data:image/png;base64,MASKED_PATCH',
+      bounds: capturedBounds,
+      title: 'Inpaint · Lantern Glow',
+      seed: 8812,
+      clearConsumedMask: true,
+    });
+    const committed = commitCanvasChange(snap, history, afterInpaint);
+
+    // Base Image, original Paint Layer strokes, and Control Reference remain 100% preserved
+    expect(committed.canvas.layers.find((l) => l.kind === 'base')?.imageDataUrl).toBe(
+      originalBaseUrl,
+    );
+    expect(committed.canvas.layers.find((l) => l.id === 'layer-paint')?.strokes).toHaveLength(1);
+    expect(
+      committed.canvas.layers.find((l) => l.kind === 'control')?.artworkTitle,
+    ).toBe('pose-guide.png');
+
+    // New masked inpaint layer is inserted below mask/control and pinned to capturedBounds
+    const inpaintLayer = committed.canvas.layers.find(
+      (l) => l.name === 'Inpaint · Lantern Glow',
+    );
+    expect(inpaintLayer).toBeDefined();
+    expect(inpaintLayer?.kind).toBe('paint');
+    expect(inpaintLayer?.imageBounds).toEqual(capturedBounds);
+    expect(countMaskStrokes(committed.canvas)).toBe(0);
+
+    const inpaintIdx = committed.canvas.layers.findIndex((l) => l.id === inpaintLayer!.id);
+    const maskIdx = committed.canvas.layers.findIndex((l) => l.kind === 'mask');
+    const paintIdx = committed.canvas.layers.findIndex((l) => l.id === 'layer-paint');
+    expect(inpaintIdx).toBeGreaterThan(paintIdx);
+    expect(inpaintIdx).toBeLessThan(maskIdx);
+
+    // Single Undo restores original layers AND original mask strokes
+    const undone = undoCanvasChange(committed.canvas, committed.history);
+    expect(
+      undone.canvas.layers.find((l) => l.name === 'Inpaint · Lantern Glow'),
+    ).toBeUndefined();
+    expect(countMaskStrokes(undone.canvas)).toBe(1);
   });
 });

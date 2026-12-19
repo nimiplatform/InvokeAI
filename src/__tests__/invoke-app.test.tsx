@@ -234,4 +234,86 @@ describe('InvokeAI Studio App — UI, AI Director apply flow & transient disconn
       expect(screen.getByTestId('inv-gallery-count')).toHaveTextContent('5');
     });
   });
+
+  it('does not overwrite subsequent user canvas edits when an older async Runtime generation finishes late', async () => {
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    let resolveSubmit: ((value: unknown) => void) | null = null;
+    const submit = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+
+    const fakeScope = {
+      signal: new AbortController().signal,
+      client: {
+        ai: {
+          scenarioJobs: {
+            submit,
+            subscribe: vi.fn(),
+            get: vi.fn(),
+            cancel: vi.fn(),
+          },
+          artifacts: { read: vi.fn() },
+        },
+      },
+    } as unknown as NimiAppScope;
+
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: fakeScope }));
+
+    render(<App />);
+    fireEvent.click(screen.getByTestId('inv-open-ai-btn'));
+    fireEvent.click(screen.getByTestId('inv-ai-image-btn'));
+
+    await waitFor(() => {
+      expect(submit).toHaveBeenCalledTimes(1);
+    });
+
+    // User switches canvas to another starter asset ("Ceramic Tea Still Life") while generation is in flight!
+    fireEvent.click(screen.getByText('Ceramic Tea Still Life'));
+    expect((screen.getByTestId('inv-positive-prompt') as HTMLTextAreaElement).value).toContain(
+      'stoneware kyusu teapot',
+    );
+
+    // Now the older async generation completes!
+    resolveSubmit!({
+      job: {
+        jobId: 'job-stale-1',
+        scenarioType: 'image-generate',
+        status: 'completed',
+        progressPercent: 100,
+        progressCurrentStep: 1,
+        progressTotalSteps: 1,
+        reasonCode: '',
+        reasonDetail: '',
+        artifacts: [
+          {
+            artifactRole: 'primary',
+            artifactId: 'art-stale-1',
+            mimeType: 'image/png',
+            bytes: pngBytes,
+            sizeBytes: pngBytes.byteLength,
+            sha256: 'abc',
+            durationMs: 0,
+            width: 512,
+            height: 512,
+            sampleRateHz: 0,
+            channels: 0,
+            seed: 31337,
+          },
+        ],
+        traceId: 'trace-stale',
+        createdAt: null,
+        updatedAt: null,
+      },
+    });
+
+    // Staged notice appears, Gallery receives the generated asset, AND active Ceramic Tea recipe/canvas is NOT overwritten!
+    expect(await screen.findByTestId('inv-ai-staged-result')).toBeInTheDocument();
+    expect(screen.getByTestId('inv-gallery-count')).toHaveTextContent('5');
+    expect((screen.getByTestId('inv-positive-prompt') as HTMLTextAreaElement).value).toContain(
+      'stoneware kyusu teapot',
+    );
+  });
 });
