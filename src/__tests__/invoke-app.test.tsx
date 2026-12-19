@@ -316,4 +316,131 @@ describe('InvokeAI Studio App — UI, AI Director apply flow & transient disconn
       'stoneware kyusu teapot',
     );
   });
+
+  it('re-enables the Generate button cleanly when an in-flight Runtime image request is aborted on disconnect', async () => {
+    const shell = mountSiblingShell();
+    let resolveSubmit: ((value: unknown) => void) | null = null;
+    const submit = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+
+    const scopeController = new AbortController();
+    const fakeScope = {
+      signal: scopeController.signal,
+      client: {
+        ai: {
+          scenarioJobs: {
+            submit,
+            subscribe: vi.fn(),
+            get: vi.fn(),
+            cancel: vi.fn(),
+          },
+          artifacts: { read: vi.fn() },
+        },
+      },
+    } as unknown as NimiAppScope;
+
+    setRequireRuntimeOverride(async () => ({ ok: true, scope: fakeScope }));
+
+    render(<App />);
+    fireEvent.click(screen.getByTestId('inv-open-ai-btn'));
+    const btn = screen.getByTestId('inv-ai-image-btn') as HTMLButtonElement;
+    fireEvent.click(btn);
+
+    await waitFor(() => {
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(btn.disabled).toBe(true);
+    });
+
+    // Simulate disconnect / abort while generation is still in flight
+    scopeController.abort();
+    shell.dispatchEvent(
+      new CustomEvent('nimi:scope-change', {
+        detail: { scope: null, retained: true, reason: 'transient-disconnect' },
+      }),
+    );
+    resolveSubmit!({
+      job: {
+        jobId: 'job-aborted-1',
+        scenarioType: 'image-generate',
+        status: 'canceled',
+        progressPercent: 0,
+        progressCurrentStep: 0,
+        progressTotalSteps: 1,
+        reasonCode: '',
+        reasonDetail: '',
+        artifacts: [],
+        traceId: 'trace-aborted',
+        createdAt: null,
+        updatedAt: null,
+      },
+    });
+
+    await waitFor(() => {
+      expect(btn.disabled).toBe(false);
+    });
+  });
+
+  it('blocks inpaint Runtime inference when mask strokes have zero pixels inside the Generation Box', async () => {
+    const canvasMod = await import('@/core/canvas');
+    const exportSpy = vi
+      .spyOn(canvasMod, 'exportCanvasBboxSourceAndMaskPngs')
+      .mockResolvedValue({
+        sourcePngBytes: new Uint8Array([1, 2, 3]),
+        sourceImageDataUrl: 'data:image/png;base64,AA==',
+        maskPngBytes: new Uint8Array([4, 5, 6]),
+        maskAlphaMap: new Uint8Array(64 * 64), // all zeros -> no masked pixels inside bbox
+        bbox: { x: 128, y: 128, width: 512, height: 512 },
+        width: 64,
+        height: 64,
+        hasMask: true,
+      });
+
+    const requireFn = vi.fn();
+    setRequireRuntimeOverride(requireFn);
+
+    // Seed workspace with an inverted/mask state so runInpaint triggers export
+    const { createInitialWorkspaceState, saveWorkspaceState } = await import('@/core/gallery');
+    const seeded = createInitialWorkspaceState();
+    saveWorkspaceState({
+      ...seeded,
+      canvas: {
+        ...seeded.canvas,
+        layers: seeded.canvas.layers.map((layer) =>
+          layer.kind === 'mask'
+            ? {
+                ...layer,
+                strokes: [
+                  {
+                    id: 'out-of-box-mask',
+                    mode: 'mask' as const,
+                    color: '#f5a623',
+                    size: 16,
+                    opacity: 0.7,
+                    points: [{ x: 10, y: 10 }],
+                  },
+                ],
+              }
+            : layer,
+        ),
+      },
+    });
+
+    try {
+      render(<App />);
+      fireEvent.click(screen.getByTestId('inv-open-ai-btn'));
+      fireEvent.click(screen.getByTestId('inv-ai-image-btn'));
+
+      expect(await screen.findByTestId('inv-ai-error')).toHaveTextContent(
+        /No masked pixels fall inside the Generation Box/i,
+      );
+      expect(requireFn).not.toHaveBeenCalled();
+      expect((screen.getByTestId('inv-ai-image-btn') as HTMLButtonElement).disabled).toBe(false);
+    } finally {
+      exportSpy.mockRestore();
+    }
+  });
 });

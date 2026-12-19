@@ -136,32 +136,40 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
     setDirected(null);
     setStreamPreview('');
 
-    const result = await streamPromptArchitectTurn({
-      messages: buildPromptDirectorMessages(trimmed, props.currentRecipe),
-      signal: controller.signal,
-      onDelta: (_chunk, fullText) => {
-        setStreamPreview(fullText);
-      },
-    });
+    try {
+      const result = await streamPromptArchitectTurn({
+        messages: buildPromptDirectorMessages(trimmed, props.currentRecipe),
+        signal: controller.signal,
+        onDelta: (_chunk, fullText) => {
+          setStreamPreview(fullText);
+        },
+      });
 
-    setIsDirecting(false);
+      if (controller.signal.aborted || activeAbortRef.current !== controller) {
+        return;
+      }
 
-    if (result.status === 'connection-required' || result.status === 'canceled') {
-      return;
+      if (result.status === 'connection-required' || result.status === 'canceled') {
+        return;
+      }
+
+      if (result.status === 'failed') {
+        setErrorText(result.message);
+        return;
+      }
+
+      const parsed = parseDirectedRecipe(result.text);
+      if (!parsed.valid || !parsed.directed) {
+        setErrorText(parsed.errorSummary ?? 'Failed to parse directed recipe JSON.');
+        return;
+      }
+
+      setDirected(parsed.directed);
+    } finally {
+      if (activeAbortRef.current === controller) {
+        setIsDirecting(false);
+      }
     }
-
-    if (result.status === 'failed') {
-      setErrorText(result.message);
-      return;
-    }
-
-    const parsed = parseDirectedRecipe(result.text);
-    if (!parsed.valid || !parsed.directed) {
-      setErrorText(parsed.errorSummary ?? 'Failed to parse directed recipe JSON.');
-      return;
-    }
-
-    setDirected(parsed.directed);
   };
 
   const handleApplyRecipe = () => {
@@ -209,128 +217,130 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
         }
       | undefined;
 
-    if (runInpaint) {
-      try {
-        const exported = await exportCanvasBboxSourceAndMaskPngs(capturedSnapshot);
-        if (requestId !== imageRequestSeqRef.current || controller.signal.aborted) {
+    try {
+      if (runInpaint) {
+        try {
+          const exported = await exportCanvasBboxSourceAndMaskPngs(capturedSnapshot);
+          if (requestId !== imageRequestSeqRef.current || controller.signal.aborted) {
+            return;
+          }
+          if (!exported.maskAlphaMap.some((alpha) => alpha > 0)) {
+            setErrorText(
+              'No masked pixels fall inside the Generation Box. Paint mask strokes inside the box before inpainting.',
+            );
+            return;
+          }
+          widthToUse = exported.width;
+          heightToUse = exported.height;
+          capturedInpaint = {
+            sourcePngBytes: exported.sourcePngBytes,
+            sourceImageDataUrl: exported.sourceImageDataUrl,
+            maskPngBytes: exported.maskPngBytes,
+            maskAlphaMap: exported.maskAlphaMap,
+            bbox: exported.bbox,
+            width: exported.width,
+            height: exported.height,
+            strength: inpaintStrength,
+          };
+        } catch (err) {
+          if (requestId === imageRequestSeqRef.current) {
+            setErrorText(
+              err instanceof Error ? err.message : 'Failed to export canvas source and mask PNGs.',
+            );
+          }
           return;
         }
-        widthToUse = exported.width;
-        heightToUse = exported.height;
-        capturedInpaint = {
-          sourcePngBytes: exported.sourcePngBytes,
-          sourceImageDataUrl: exported.sourceImageDataUrl,
-          maskPngBytes: exported.maskPngBytes,
-          maskAlphaMap: exported.maskAlphaMap,
-          bbox: exported.bbox,
-          width: exported.width,
-          height: exported.height,
-          strength: inpaintStrength,
-        };
-      } catch (err) {
-        if (requestId === imageRequestSeqRef.current) {
-          setIsGeneratingImage(false);
-          setImageProgress(null);
-          setErrorText(
-            err instanceof Error ? err.message : 'Failed to export canvas source and mask PNGs.',
-          );
-        }
+      }
+
+      const result = await generateRuntimeCanvasImage({
+        prompt: promptToUse,
+        negativePrompt: negativeToUse,
+        width: widthToUse,
+        height: heightToUse,
+        seed: props.currentRecipe.seedLocked ? props.currentRecipe.seed : undefined,
+        ...(capturedInpaint
+          ? {
+              inpaint: {
+                sourcePngBytes: capturedInpaint.sourcePngBytes,
+                maskPngBytes: capturedInpaint.maskPngBytes,
+                strength: capturedInpaint.strength,
+              },
+            }
+          : {}),
+        signal: controller.signal,
+        onProgress: (status, percent) => {
+          if (requestId === imageRequestSeqRef.current) {
+            setImageProgress(`${status} (${Math.round(percent)}%)`);
+          }
+        },
+      });
+
+      if (requestId !== imageRequestSeqRef.current || controller.signal.aborted) {
         return;
       }
-    }
 
-    const result = await generateRuntimeCanvasImage({
-      prompt: promptToUse,
-      negativePrompt: negativeToUse,
-      width: widthToUse,
-      height: heightToUse,
-      seed: props.currentRecipe.seedLocked ? props.currentRecipe.seed : undefined,
-      ...(capturedInpaint
-        ? {
-            inpaint: {
-              sourcePngBytes: capturedInpaint.sourcePngBytes,
-              maskPngBytes: capturedInpaint.maskPngBytes,
-              strength: capturedInpaint.strength,
-            },
+      if (result.status === 'connection-required' || result.status === 'canceled') {
+        return;
+      }
+
+      if (result.status === 'failed') {
+        setErrorText(result.message);
+        return;
+      }
+
+      let payload: RuntimeImageApplicationPayload;
+      if (result.mode === 'inpaint' && capturedInpaint) {
+        try {
+          setImageProgress('Compositing masked inpaint layer...');
+          const composited = await compositeInpaintResultWithMask({
+            generatedImageDataUrl: result.imageDataUrl,
+            sourceImageDataUrl: capturedInpaint.sourceImageDataUrl,
+            maskAlphaMap: capturedInpaint.maskAlphaMap,
+            width: capturedInpaint.width,
+            height: capturedInpaint.height,
+          });
+          if (requestId !== imageRequestSeqRef.current || controller.signal.aborted) {
+            return;
           }
-        : {}),
-      signal: controller.signal,
-      onProgress: (status, percent) => {
-        if (requestId === imageRequestSeqRef.current) {
-          setImageProgress(`${status} (${Math.round(percent)}%)`);
-        }
-      },
-    });
-
-    if (requestId !== imageRequestSeqRef.current || controller.signal.aborted) {
-      return;
-    }
-
-    if (result.status === 'connection-required' || result.status === 'canceled') {
-      setIsGeneratingImage(false);
-      setImageProgress(null);
-      return;
-    }
-
-    if (result.status === 'failed') {
-      setIsGeneratingImage(false);
-      setImageProgress(null);
-      setErrorText(result.message);
-      return;
-    }
-
-    let payload: RuntimeImageApplicationPayload;
-    if (result.mode === 'inpaint' && capturedInpaint) {
-      try {
-        setImageProgress('Compositing masked inpaint layer...');
-        const composited = await compositeInpaintResultWithMask({
-          generatedImageDataUrl: result.imageDataUrl,
-          sourceImageDataUrl: capturedInpaint.sourceImageDataUrl,
-          maskAlphaMap: capturedInpaint.maskAlphaMap,
-          width: capturedInpaint.width,
-          height: capturedInpaint.height,
-        });
-        if (requestId !== imageRequestSeqRef.current || controller.signal.aborted) {
+          payload = {
+            imageDataUrl: composited.maskedLayerDataUrl,
+            galleryThumbnailDataUrl: composited.previewDataUrl,
+            width: capturedInpaint.width,
+            height: capturedInpaint.height,
+            seed: result.seed,
+            isInpaint: true,
+            inpaintBounds: capturedInpaint.bbox,
+            submittedRevision,
+          };
+        } catch (err) {
+          setErrorText(
+            err instanceof Error
+              ? err.message
+              : 'Failed to composite generated result with canvas mask.',
+          );
           return;
         }
+      } else {
         payload = {
-          imageDataUrl: composited.maskedLayerDataUrl,
-          galleryThumbnailDataUrl: composited.previewDataUrl,
-          width: capturedInpaint.width,
-          height: capturedInpaint.height,
+          imageDataUrl: result.imageDataUrl,
+          galleryThumbnailDataUrl: result.imageDataUrl,
+          width: result.width,
+          height: result.height,
           seed: result.seed,
-          isInpaint: true,
-          inpaintBounds: capturedInpaint.bbox,
+          isInpaint: false,
           submittedRevision,
         };
-      } catch (err) {
+      }
+
+      const appliedImmediately = props.onApplyRuntimeImage(payload);
+      if (!appliedImmediately) {
+        setStagedResult(payload);
+      }
+    } finally {
+      if (requestId === imageRequestSeqRef.current) {
         setIsGeneratingImage(false);
         setImageProgress(null);
-        setErrorText(
-          err instanceof Error
-            ? err.message
-            : 'Failed to composite generated result with canvas mask.',
-        );
-        return;
       }
-    } else {
-      payload = {
-        imageDataUrl: result.imageDataUrl,
-        galleryThumbnailDataUrl: result.imageDataUrl,
-        width: result.width,
-        height: result.height,
-        seed: result.seed,
-        isInpaint: false,
-        submittedRevision,
-      };
-    }
-
-    setIsGeneratingImage(false);
-    setImageProgress(null);
-
-    const appliedImmediately = props.onApplyRuntimeImage(payload);
-    if (!appliedImmediately) {
-      setStagedResult(payload);
     }
   };
 
