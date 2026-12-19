@@ -527,6 +527,7 @@ export function App() {
       readonly width: number;
       readonly height: number;
       readonly seed?: number;
+      readonly isInpaint?: boolean;
     }) => {
       setWorkspace((prev) => {
         const nextRecipe: GenerationRecipe = {
@@ -543,6 +544,8 @@ export function App() {
           seed: nextRecipe.seed,
           width: payload.width,
           height: payload.height,
+          preserveBbox: payload.isInpaint,
+          clearMasks: payload.isInpaint,
         });
         const { canvas, history } = commitCanvasChange(
           prev.canvas,
@@ -561,7 +564,11 @@ export function App() {
           activeGalleryId: asset.id,
         };
       });
-      flashStatus('Applied generated image from Nimi Runtime onto Unified Canvas');
+      flashStatus(
+        payload.isInpaint
+          ? 'Applied inpainted result onto Unified Canvas (Undo available)'
+          : 'Applied generated image from Nimi Runtime onto Unified Canvas',
+      );
     },
     [flashStatus],
   );
@@ -669,6 +676,7 @@ export function App() {
       <AiStudioDrawer
         isOpen={aiDrawerOpen}
         currentRecipe={workspace.recipe}
+        canvasSnapshot={workspace.canvas}
         onClose={() => setAiDrawerOpen(false)}
         onApplyDirectedRecipe={handleApplyDirectedRecipe}
         onApplyRuntimeImage={handleApplyRuntimeImage}

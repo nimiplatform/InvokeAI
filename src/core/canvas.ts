@@ -326,14 +326,16 @@ export function setBaseLayerArtwork(
     readonly seed?: number;
     readonly width?: number;
     readonly height?: number;
+    readonly preserveBbox?: boolean;
+    readonly clearMasks?: boolean;
   },
 ): CanvasSnapshot {
   const nextBbox =
-    payload.width && payload.height
+    !payload.preserveBbox && payload.width && payload.height
       ? createCenteredBoundingBox(payload.width, payload.height)
       : snapshot.bbox;
 
-  return {
+  const baseUpdated: CanvasSnapshot = {
     ...snapshot,
     bbox: nextBbox,
     layers: snapshot.layers.map((layer) =>
@@ -350,6 +352,8 @@ export function setBaseLayerArtwork(
         : layer,
     ),
   };
+
+  return payload.clearMasks ? clearMaskLayers(baseUpdated) : baseUpdated;
 }
 
 export function importImageToCanvas(
@@ -672,4 +676,198 @@ export function getBlendModeLabel(mode: LayerBlendMode): string {
     default:
       return 'Normal';
   }
+}
+
+export function alignDiffusionDimension(value: number): number {
+  const clamped = Math.max(64, Math.min(4096, Math.round(value)));
+  return Math.max(64, Math.min(4096, Math.round(clamped / 8) * 8));
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement | null> {
+  if (typeof Image === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
+async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+  const blob = await new Promise<Blob | null>((resolve) => {
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob((b) => resolve(b), 'image/png');
+    } else {
+      resolve(null);
+    }
+  });
+  if (blob) {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  const dataUrl = canvas.toDataURL('image/png');
+  const comma = dataUrl.indexOf(',');
+  if (comma === -1) {
+    throw new Error('Failed to encode canvas PNG bytes');
+  }
+  const binary = atob(dataUrl.slice(comma + 1));
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+export interface ExportedInpaintPair {
+  readonly sourcePngBytes: Uint8Array;
+  readonly maskPngBytes: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+  readonly hasMask: boolean;
+}
+
+/**
+ * Exports pixel-aligned source PNG and binary inpaint mask PNG (white = edit,
+ * black = preserve per Nimi R063 local diffusion contract) cropped to the
+ * active bounding box at exact multiple-of-8 dimensions.
+ */
+export async function exportCanvasBboxSourceAndMaskPngs(
+  snapshot: CanvasSnapshot,
+  options: { readonly loadedImages?: ReadonlyMap<string, HTMLImageElement> } = {},
+): Promise<ExportedInpaintPair> {
+  const { bbox } = snapshot;
+  const width = alignDiffusionDimension(bbox.width);
+  const height = alignDiffusionDimension(bbox.height);
+  const hasMask = countMaskStrokes(snapshot) > 0 || snapshot.maskInverted;
+
+  const images = new Map<string, HTMLImageElement>(options.loadedImages ?? []);
+  for (const layer of snapshot.layers) {
+    if (
+      layer.visible &&
+      layer.kind !== 'mask' &&
+      layer.kind !== 'control' &&
+      layer.imageDataUrl &&
+      !images.has(layer.imageDataUrl)
+    ) {
+      const loaded = await loadImageElement(layer.imageDataUrl);
+      if (loaded) {
+        images.set(layer.imageDataUrl, loaded);
+      }
+    }
+  }
+
+  // 1. Clean source raster cropped to bbox (base + paint layers only; mask/control/bbox hidden)
+  const stageCanvas = document.createElement('canvas');
+  stageCanvas.width = CANVAS_STAGE_WIDTH;
+  stageCanvas.height = CANVAS_STAGE_HEIGHT;
+  const stageCtx = stageCanvas.getContext('2d');
+  if (!stageCtx) {
+    throw new Error('2D canvas context unavailable for source PNG export');
+  }
+  const sourceSnapshot: CanvasSnapshot = {
+    ...snapshot,
+    layers: snapshot.layers.map((layer) =>
+      layer.kind === 'mask' || layer.kind === 'control'
+        ? { ...layer, visible: false }
+        : layer,
+    ),
+  };
+  compositeCanvasToContext(stageCtx, sourceSnapshot, {
+    loadedImages: images,
+    showBoundingBox: false,
+  });
+
+  const sourceCanvas = document.createElement('canvas');
+  sourceCanvas.width = width;
+  sourceCanvas.height = height;
+  const sourceCtx = sourceCanvas.getContext('2d');
+  if (!sourceCtx) {
+    throw new Error('2D canvas context unavailable for cropped source PNG export');
+  }
+  sourceCtx.drawImage(
+    stageCanvas,
+    bbox.x,
+    bbox.y,
+    bbox.width,
+    bbox.height,
+    0,
+    0,
+    width,
+    height,
+  );
+
+  // 2. Binary white-edit / black-preserve mask at exact matching width x height
+  const maskStageCanvas = document.createElement('canvas');
+  maskStageCanvas.width = CANVAS_STAGE_WIDTH;
+  maskStageCanvas.height = CANVAS_STAGE_HEIGHT;
+  const maskStageCtx = maskStageCanvas.getContext('2d');
+  if (!maskStageCtx) {
+    throw new Error('2D canvas context unavailable for mask stage export');
+  }
+  for (const layer of snapshot.layers) {
+    if (layer.kind !== 'mask' || !layer.visible || layer.opacity <= 0) continue;
+    const layerOff = document.createElement('canvas');
+    layerOff.width = CANVAS_STAGE_WIDTH;
+    layerOff.height = CANVAS_STAGE_HEIGHT;
+    const layerCtx = layerOff.getContext('2d');
+    if (!layerCtx) continue;
+
+    if (snapshot.maskInverted) {
+      layerCtx.fillStyle = '#ffffff';
+      layerCtx.fillRect(bbox.x, bbox.y, bbox.width, bbox.height);
+    }
+    for (const stroke of layer.strokes) {
+      if (snapshot.maskInverted && stroke.mode === 'mask') {
+        drawStrokePath(layerCtx, { ...stroke, mode: 'eraser' }, true);
+      } else {
+        drawStrokePath(layerCtx, stroke, true);
+      }
+    }
+    maskStageCtx.drawImage(layerOff, 0, 0);
+  }
+
+  const maskCanvas = document.createElement('canvas');
+  maskCanvas.width = width;
+  maskCanvas.height = height;
+  const maskCtx = maskCanvas.getContext('2d');
+  if (!maskCtx) {
+    throw new Error('2D canvas context unavailable for mask PNG export');
+  }
+  maskCtx.clearRect(0, 0, width, height);
+  maskCtx.drawImage(
+    maskStageCanvas,
+    bbox.x,
+    bbox.y,
+    bbox.width,
+    bbox.height,
+    0,
+    0,
+    width,
+    height,
+  );
+
+  // Normalize to strict opaque binary PNG (white #ffffff = edit, black #000000 = preserve)
+  const maskImageData = maskCtx.getImageData(0, 0, width, height);
+  const px = maskImageData.data;
+  for (let i = 0; i < px.length; i += 4) {
+    const isEdited = (px[i + 3] ?? 0) >= 64;
+    const v = isEdited ? 255 : 0;
+    px[i] = v;
+    px[i + 1] = v;
+    px[i + 2] = v;
+    px[i + 3] = 255;
+  }
+  maskCtx.putImageData(maskImageData, 0, 0);
+
+  const [sourcePngBytes, maskPngBytes] = await Promise.all([
+    canvasToPngBytes(sourceCanvas),
+    canvasToPngBytes(maskCanvas),
+  ]);
+
+  return {
+    sourcePngBytes,
+    maskPngBytes,
+    width,
+    height,
+    hasMask,
+  };
 }

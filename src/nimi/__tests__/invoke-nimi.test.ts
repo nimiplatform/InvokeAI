@@ -231,7 +231,9 @@ describe('InvokeAI AI Prompt Director parser & runtime calls', () => {
       expect.objectContaining({
         type: 'image-generate',
         size: '768x512',
-        aspectRatio: '3:2',
+        aspectRatio: '',
+        quality: '',
+        style: '',
         outputFormat: 'png',
       }),
       { selection: { slotId: SLOT_IMAGE_CANVAS } },
@@ -241,6 +243,119 @@ describe('InvokeAI AI Prompt Director parser & runtime calls', () => {
     if (result.status === 'completed') {
       expect(result.imageDataUrl.startsWith('data:image/png;base64,')).toBe(true);
       expect(result.width).toBe(768);
+      expect(result.height).toBe(512);
+      expect(result.mode).toBe('text-to-image');
+    }
+  });
+
+  it('uploads pixel-aligned source + mask PNGs via artifacts.uploadStream and submits canonical inpaint inputs', async () => {
+    const sourcePng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2]);
+    const maskPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 3, 4]);
+    const resultPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 9]);
+
+    let uploadIndex = 0;
+    const uploadStream = vi.fn(async (input: { body: Uint8Array; mimeType: string }) => {
+      uploadIndex += 1;
+      return {
+        artifactId: uploadIndex === 1 ? 'art-src-1' : 'art-mask-1',
+        sizeBytes: input.body.byteLength,
+        mimeType: input.mimeType,
+      };
+    });
+
+    const submit = vi.fn(async () => ({
+      job: {
+        jobId: 'job-inpaint-1',
+        scenarioType: 'image-generate',
+        status: 'completed',
+        progressPercent: 100,
+        progressCurrentStep: 4,
+        progressTotalSteps: 4,
+        reasonCode: '',
+        reasonDetail: '',
+        artifacts: [
+          {
+            artifactRole: 'primary',
+            artifactId: 'art-out-1',
+            mimeType: 'image/png',
+            bytes: resultPng,
+            sizeBytes: resultPng.byteLength,
+            sha256: 'def',
+            durationMs: 0,
+            width: 512,
+            height: 512,
+            sampleRateHz: 0,
+            channels: 0,
+            seed: 777,
+          },
+        ],
+        traceId: 'trace-inpaint',
+        createdAt: null,
+        updatedAt: null,
+      },
+    }));
+
+    const fakeScope = {
+      signal: new AbortController().signal,
+      client: {
+        ai: {
+          scenarioJobs: { submit, subscribe: vi.fn(), get: vi.fn(), cancel: vi.fn() },
+          artifacts: { read: vi.fn(), uploadStream },
+        },
+      },
+    } as unknown as NimiAppScope;
+
+    const result = await generateRuntimeCanvasImage({
+      prompt: 'Replace masked region with warm golden lantern',
+      negativePrompt: 'blurry',
+      width: 510,
+      height: 514,
+      seed: 777,
+      inpaint: {
+        sourcePngBytes: sourcePng,
+        maskPngBytes: maskPng,
+        strength: 0.72,
+      },
+      requireRuntimeFn: async () => ({ ok: true, scope: fakeScope }),
+    });
+
+    expect(uploadStream).toHaveBeenCalledTimes(2);
+    expect(uploadStream).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ body: sourcePng, mimeType: 'image/png' }),
+    );
+    expect(uploadStream).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ body: maskPng, mimeType: 'image/png' }),
+    );
+    expect(submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'image-generate',
+        size: '512x512',
+        aspectRatio: '',
+        quality: '',
+        style: '',
+        strength: 0.72,
+        outputFormat: 'png',
+        inputs: [
+          {
+            role: 'source',
+            mediaKind: 'image',
+            ref: { artifactId: 'art-src-1', displayName: 'canvas-source.png' },
+          },
+          {
+            role: 'mask',
+            mediaKind: 'image',
+            ref: { artifactId: 'art-mask-1', displayName: 'canvas-mask.png' },
+          },
+        ],
+      }),
+      { selection: { slotId: SLOT_IMAGE_CANVAS } },
+    );
+    expect(result.status).toBe('completed');
+    if (result.status === 'completed') {
+      expect(result.mode).toBe('inpaint');
+      expect(result.width).toBe(512);
       expect(result.height).toBe(512);
     }
   });

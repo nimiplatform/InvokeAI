@@ -8,7 +8,8 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { GalleryAsset, GenerationRecipe } from '@/core/types';
+import { countMaskStrokes, exportCanvasBboxSourceAndMaskPngs } from '@/core/canvas';
+import type { CanvasSnapshot, GalleryAsset, GenerationRecipe } from '@/core/types';
 import {
   buildPromptDirectorMessages,
   buildRecipeAndAssetFromDirected,
@@ -26,6 +27,7 @@ import {
 export interface AiStudioDrawerProps {
   readonly isOpen: boolean;
   readonly currentRecipe: GenerationRecipe;
+  readonly canvasSnapshot: CanvasSnapshot;
   readonly onClose: () => void;
   readonly onApplyDirectedRecipe: (payload: {
     readonly recipe: GenerationRecipe;
@@ -36,6 +38,7 @@ export interface AiStudioDrawerProps {
     readonly width: number;
     readonly height: number;
     readonly seed?: number;
+    readonly isInpaint?: boolean;
   }) => void;
 }
 
@@ -48,8 +51,13 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
 
   const [isGeneratingImage, setIsGeneratingImage] = useState(false);
   const [imageProgress, setImageProgress] = useState<string | null>(null);
+  const [inpaintStrength, setInpaintStrength] = useState(0.75);
+  const [useMaskInpaint, setUseMaskInpaint] = useState(true);
 
   const activeAbortRef = useRef<AbortController | null>(null);
+
+  const hasCanvasMask =
+    countMaskStrokes(props.canvasSnapshot) > 0 || props.canvasSnapshot.maskInverted;
 
   useEffect(() => {
     return () => {
@@ -120,8 +128,7 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
   const handleGenerateRuntimeImage = async () => {
     const promptToUse = directed?.positivePrompt ?? props.currentRecipe.positivePrompt;
     const negativeToUse = directed?.negativePrompt ?? props.currentRecipe.negativePrompt;
-    const widthToUse = directed?.width ?? props.currentRecipe.width;
-    const heightToUse = directed?.height ?? props.currentRecipe.height;
+    const runInpaint = hasCanvasMask && useMaskInpaint;
 
     activeAbortRef.current?.abort();
     const controller = new AbortController();
@@ -129,7 +136,41 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
 
     setIsGeneratingImage(true);
     setErrorText(null);
-    setImageProgress('Submitting job to Nimi Runtime...');
+    setImageProgress(
+      runInpaint
+        ? 'Exporting pixel-aligned source & mask PNGs...'
+        : 'Submitting job to Nimi Runtime...',
+    );
+
+    let widthToUse = directed?.width ?? props.currentRecipe.width;
+    let heightToUse = directed?.height ?? props.currentRecipe.height;
+    let inpaintPayload:
+      | {
+          readonly sourcePngBytes: Uint8Array;
+          readonly maskPngBytes: Uint8Array;
+          readonly strength: number;
+        }
+      | undefined;
+
+    if (runInpaint) {
+      try {
+        const exported = await exportCanvasBboxSourceAndMaskPngs(props.canvasSnapshot);
+        widthToUse = exported.width;
+        heightToUse = exported.height;
+        inpaintPayload = {
+          sourcePngBytes: exported.sourcePngBytes,
+          maskPngBytes: exported.maskPngBytes,
+          strength: inpaintStrength,
+        };
+      } catch (err) {
+        setIsGeneratingImage(false);
+        setImageProgress(null);
+        setErrorText(
+          err instanceof Error ? err.message : 'Failed to export canvas source and mask PNGs.',
+        );
+        return;
+      }
+    }
 
     const result = await generateRuntimeCanvasImage({
       prompt: promptToUse,
@@ -137,6 +178,7 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
       width: widthToUse,
       height: heightToUse,
       seed: props.currentRecipe.seedLocked ? props.currentRecipe.seed : undefined,
+      ...(inpaintPayload ? { inpaint: inpaintPayload } : {}),
       signal: controller.signal,
       onProgress: (status, percent) => {
         setImageProgress(`${status} (${Math.round(percent)}%)`);
@@ -160,6 +202,7 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
       width: result.width,
       height: result.height,
       seed: result.seed,
+      isInpaint: result.mode === 'inpaint',
     });
   };
 
@@ -370,10 +413,42 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
             </span>
           </div>
           <p className="m-0 text-[11px] leading-relaxed text-[var(--inv-text-dim)]">
-            When you bind an image model to the optional <code>image_canvas</code> slot in
-            Nimi Center, synthesize directly onto your Unified Canvas Base Layer using the{' '}
-            {directed ? 'directed recipe' : 'active workbench prompt'}.
+            {hasCanvasMask && useMaskInpaint
+              ? 'Painted mask detected on canvas: exports pixel-aligned source & binary mask PNGs (white = edit, black = preserve) to Nimi Runtime.'
+              : `When you bind an image model to the optional image_canvas slot in Nimi Center, synthesize directly onto your Unified Canvas Base Layer using the ${directed ? 'directed recipe' : 'active workbench prompt'}.`}
           </p>
+          {hasCanvasMask && (
+            <div className="flex flex-col gap-2 rounded-lg border border-[var(--inv-border)] bg-[var(--inv-surface)]/80 p-2.5 text-[11px]">
+              <label className="flex items-center justify-between gap-2 text-[var(--inv-text)]">
+                <span>Inpaint painted mask (source + mask)</span>
+                <input
+                  type="checkbox"
+                  data-testid="inv-ai-inpaint-toggle"
+                  checked={useMaskInpaint}
+                  onChange={(e) => setUseMaskInpaint(e.target.checked)}
+                />
+              </label>
+              {useMaskInpaint && (
+                <label className="flex flex-col gap-1 text-[var(--inv-text-muted)]">
+                  <span className="flex items-center justify-between">
+                    <span>Denoising Strength</span>
+                    <span className="font-mono text-[var(--inv-text)]">
+                      {inpaintStrength.toFixed(2)}
+                    </span>
+                  </span>
+                  <input
+                    type="range"
+                    data-testid="inv-ai-inpaint-strength"
+                    min={0.1}
+                    max={1}
+                    step={0.05}
+                    value={inpaintStrength}
+                    onChange={(e) => setInpaintStrength(Number(e.target.value))}
+                  />
+                </label>
+              )}
+            </div>
+          )}
           <button
             type="button"
             data-testid="inv-ai-image-btn"
@@ -389,7 +464,9 @@ export function AiStudioDrawer(props: AiStudioDrawerProps) {
             ) : (
               <>
                 <ImageIcon className="h-3.5 w-3.5" />
-                Generate via Runtime Image Slot
+                {hasCanvasMask && useMaskInpaint
+                  ? 'Inpaint Masked Region via Runtime'
+                  : 'Generate via Runtime Image Slot'}
               </>
             )}
           </button>

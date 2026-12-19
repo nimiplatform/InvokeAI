@@ -15,7 +15,7 @@ InvokeAI is a local-first Unified Canvas, Inpaint Mask, and Node-Workflow creati
 Click **AI Studio** in the top toolbar to open the on-demand **AI Prompt & Image Studio** drawer backed by your connected Nimi PC:
 
 - **AI Prompt & Composition Director (`prompt_architect` — `text.generate`, required slot)**: Enter a short creative idea (or click **Sample Idea** for a sunlit Kyoto woodworking studio brief) and click **Direct Prompt & Style Recipe**. Review the generated title, positive/negative prompts, style tags, sampler parameters, color palette, and composition notes, then click **Apply Recipe & Add to Gallery** to load it onto the Unified Canvas and save it to your Gallery Vault.
-- **Optional Runtime Image Canvas (`image_canvas` — `image.generate`, optional slot)**: When you bind an image generation model in Nimi Center, click **Generate via Runtime Image Slot** to submit an async image generation job through Nimi Runtime and load the resulting image directly onto your Base Image layer and Gallery.
+- **Optional Runtime Image Canvas & Mask Inpainting (`image_canvas` — `image.generate`, optional slot)**: When you bind an image model in Nimi Center, click **Generate via Runtime Image Slot** for text-to-image synthesis, or paint an inpaint mask on the Unified Canvas and click **Inpaint Masked Region via Runtime** to upload pixel-aligned `source` and binary `mask` PNGs (white = edit, black = preserve) via Nimi Runtime artifact custody, composite the returned image back onto your canvas with full Undo/Redo support, and save it to your Gallery.
 
 If Nimi is disconnected or a model slot is not yet configured, invoking either AI action opens Nimi Center for setup while keeping all local layers, masks, prompts, and gallery assets intact.
 

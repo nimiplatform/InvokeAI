@@ -166,13 +166,19 @@ export async function streamPromptArchitectTurn(
   }
 }
 
+export interface RuntimeInpaintInput {
+  readonly sourcePngBytes: Uint8Array;
+  readonly maskPngBytes: Uint8Array;
+  readonly strength?: number;
+}
+
 export interface GenerateRuntimeImageOptions {
   readonly prompt: string;
   readonly negativePrompt?: string;
   readonly width: number;
   readonly height: number;
   readonly seed?: number;
-  readonly style?: string;
+  readonly inpaint?: RuntimeInpaintInput;
   readonly signal?: AbortSignal;
   readonly onProgress?: (status: string, percent: number) => void;
   readonly requireRuntimeFn?: RequireRuntimeFn;
@@ -187,18 +193,15 @@ export type GenerateRuntimeImageResult =
       readonly height: number;
       readonly seed?: number;
       readonly jobId: string;
+      readonly mode: 'text-to-image' | 'inpaint';
     }
   | { readonly status: 'canceled' }
   | { readonly status: 'connection-required' }
   | { readonly status: 'failed'; readonly message: string };
 
-function computeAspectRatioToken(width: number, height: number): string {
-  if (width === height) return '1:1';
-  if (width === 768 && height === 512) return '3:2';
-  if (width === 512 && height === 768) return '2:3';
-  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
-  const d = gcd(Math.max(1, Math.round(width)), Math.max(1, Math.round(height)));
-  return `${Math.round(width / d)}:${Math.round(height / d)}`;
+function alignDiffusionSize(value: number): number {
+  const clamped = Math.max(64, Math.min(4096, Math.round(value)));
+  return Math.max(64, Math.min(4096, Math.round(clamped / 8) * 8));
 }
 
 export function bytesToBase64DataUrl(bytes: Uint8Array, mimeType: string): string {
@@ -253,18 +256,9 @@ export async function generateRuntimeCanvasImage(
     return { status: 'canceled' };
   }
 
-  const spec: NimiLocalAppImageGenerateSpec = {
-    type: 'image-generate',
-    prompt,
-    negativePrompt: options.negativePrompt?.trim() ?? '',
-    n: 1,
-    size: `${Math.round(options.width)}x${Math.round(options.height)}`,
-    aspectRatio: computeAspectRatioToken(options.width, options.height),
-    quality: '',
-    style: options.style?.trim().slice(0, 64) ?? '',
-    ...(options.seed !== undefined ? { seed: sanitizeSeed(options.seed) } : {}),
-    outputFormat: 'png',
-  };
+  const alignedWidth = alignDiffusionSize(options.width);
+  const alignedHeight = alignDiffusionSize(options.height);
+  const isInpaint = Boolean(options.inpaint);
 
   let aborted = false;
   let activeJobId: string | null = null;
@@ -287,6 +281,74 @@ export async function generateRuntimeCanvasImage(
   scope.signal.addEventListener('abort', cancelJob, { once: true });
 
   try {
+    let inputs: NimiLocalAppImageGenerateSpec['inputs'];
+    let strength: number | undefined;
+
+    const activeSlot = getNimiShell()?.getSlotState?.(SLOT_IMAGE_CANVAS) ?? null;
+    const isCloudSlot = activeSlot?.source === 'cloud';
+
+    if (options.inpaint) {
+      if (
+        options.inpaint.sourcePngBytes.byteLength === 0 ||
+        options.inpaint.maskPngBytes.byteLength === 0
+      ) {
+        return {
+          status: 'failed',
+          message: 'Inpainting requires both a non-empty source PNG and mask PNG.',
+        };
+      }
+      options.onProgress?.('uploading-mask', 3);
+      const [uploadedSource, uploadedMask] = await Promise.all([
+        scope.client.ai.artifacts.uploadStream({
+          body: options.inpaint.sourcePngBytes,
+          mimeType: 'image/png',
+          ...(options.signal ? { signal: options.signal } : {}),
+        }),
+        scope.client.ai.artifacts.uploadStream({
+          body: options.inpaint.maskPngBytes,
+          mimeType: 'image/png',
+          ...(options.signal ? { signal: options.signal } : {}),
+        }),
+      ]);
+      if (aborted || options.signal?.aborted || scope.signal.aborted) {
+        return { status: 'canceled' };
+      }
+      inputs = [
+        {
+          role: 'source',
+          mediaKind: 'image',
+          ref: { artifactId: uploadedSource.artifactId, displayName: 'canvas-source.png' },
+        },
+        {
+          role: 'mask',
+          mediaKind: 'image',
+          ref: { artifactId: uploadedMask.artifactId, displayName: 'canvas-mask.png' },
+        },
+      ];
+      if (!isCloudSlot) {
+        const rawStrength = options.inpaint.strength ?? 0.75;
+        strength = Math.max(0, Math.min(1, Number.isFinite(rawStrength) ? rawStrength : 0.75));
+      }
+    }
+
+    // Leave aspectRatio, quality, and style empty so local stable-diffusion.cpp
+    // drivers (which enforce WIDTHxHEIGHT size and reject aspectRatio/quality/style)
+    // and cloud image dialects accept the canonical contract cleanly.
+    const spec: NimiLocalAppImageGenerateSpec = {
+      type: 'image-generate',
+      prompt,
+      negativePrompt: isCloudSlot ? '' : (options.negativePrompt?.trim() ?? ''),
+      n: 1,
+      size: `${alignedWidth}x${alignedHeight}`,
+      aspectRatio: '',
+      quality: '',
+      style: '',
+      ...(!isCloudSlot && options.seed !== undefined ? { seed: sanitizeSeed(options.seed) } : {}),
+      ...(inputs ? { inputs } : {}),
+      ...(strength !== undefined ? { strength } : {}),
+      outputFormat: 'png',
+    };
+
     options.onProgress?.('submitted', 5);
     const submitted = await scope.client.ai.scenarioJobs.submit(spec, {
       selection: { slotId: SLOT_IMAGE_CANVAS },
@@ -371,10 +433,11 @@ export async function generateRuntimeCanvasImage(
       status: 'completed',
       imageDataUrl: bytesToBase64DataUrl(bytes, mimeType),
       mimeType,
-      width: artifact.width || options.width,
-      height: artifact.height || options.height,
+      width: artifact.width || alignedWidth,
+      height: artifact.height || alignedHeight,
       seed: artifact.seed ?? options.seed,
       jobId: job.jobId,
+      mode: isInpaint ? 'inpaint' : 'text-to-image',
     };
   } catch (error) {
     if (aborted || options.signal?.aborted || scope.signal.aborted) {
