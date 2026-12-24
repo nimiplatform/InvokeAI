@@ -37,6 +37,6 @@ When connected to Nimi Runtime, InvokeAI passively registers `io.github.nimiplat
 
 ## Help & Upstream Project
 
-- InvokeAI Nimi adaptation & issue tracker: https://github.com/nimiplatform/InvokeAI/issues
+- [Nimi fork](https://github.com/nimiplatform/InvokeAI) · [Report an issue](https://github.com/nimiplatform/nimi/issues)
 - Upstream InvokeAI project (Apache-2.0 license): https://github.com/invoke-ai/InvokeAI
 - Upstream InvokeAI documentation: https://invoke-ai.github.io/InvokeAI/
